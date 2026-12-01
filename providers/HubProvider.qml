@@ -7,7 +7,6 @@ Item {
     visible: false
 
     property var settings: ({})
-    property bool enabled: true
     property bool ready: false
     property bool refreshing: false
     property bool active: false
@@ -16,14 +15,14 @@ Item {
     property string usageStatusText: ""
     property string authHelpText: ""
 
-    // Combined Top-Level Metrics
+    // Combined Top-Level Metrics (double for cumulative token counters to avoid 32-bit int overflow)
     property int todayPrompts: 0
     property int todaySessions: 0
     property int todaySteps: 0
-    property int todayTotalTokens: 0
+    property double todayTotalTokens: 0
     property double todayTokenCost: 0.0
-    property int todayCacheReadTokens: 0
-    property int todayCacheCreationTokens: 0
+    property double todayCacheReadTokens: 0
+    property double todayCacheCreationTokens: 0
     property double todayCacheHitRate: 0.0
     property var todayTokensByAgent: ({})
     property var todayTokenCostByAgent: ({})
@@ -61,11 +60,25 @@ Item {
     property bool antigravityHooksInstalled: false
     property bool hooksKnown: false
     property bool hooksBusy: false
+    property string hooksError: ""
+
+    // Queued refresh/hook flags so rapid user actions aren't silently dropped
+    property bool _pendingRefresh: false
+    property bool _pendingForce: false
+    property string _pendingHookAction: ""
+    property string _pendingHookAgent: ""
+    property string _lastScannerStderr: ""
+    property string _lastHooksStderr: ""
 
     function pathFromUrl(url) {
         var value = String(url || "")
-        if (value.indexOf("file://") === 0)
-            return decodeURIComponent(value.substring(7))
+        if (value.indexOf("file://") === 0) {
+            try {
+                return decodeURIComponent(value.substring(7))
+            } catch (e) {
+                return value.substring(7)
+            }
+        }
         return value
     }
 
@@ -84,15 +97,20 @@ Item {
         command: []
 
         stdout: StdioCollector {
+            id: scannerOut
             waitForEnd: true
-            onStreamFinished: root.applyUsage(text)
+            onStreamFinished: root.applyUsage(scannerOut.text)
         }
 
         stderr: StdioCollector {
+            id: scannerErr
             waitForEnd: true
-            onStreamFinished: function(text) {
-                if (text && text.trim() !== "")
-                    console.warn("agent-hub/scanner", text.trim())
+            onStreamFinished: {
+                var t = scannerErr.text
+                if (t && t.trim() !== "") {
+                    root._lastScannerStderr = t.trim()
+                    console.warn("agent-hub/scanner", root._lastScannerStderr)
+                }
             }
         }
 
@@ -105,9 +123,16 @@ Item {
                 root.refreshing = false
             }
 
-            if (exitCode !== 0 && !root.ready) {
+            if (exitCode !== 0) {
                 root.usageStatusText = "Scanner error (exit " + exitCode + ")"
-                root.authHelpText = "Agent Hub scanner exited with an error. Check that python3 is installed."
+                root.authHelpText = root._lastScannerStderr || "Agent Hub scanner exited with an error. Check that python3 is installed."
+            }
+
+            if (root._pendingRefresh) {
+                var nextForce = root._pendingForce
+                root._pendingRefresh = false
+                root._pendingForce = false
+                Qt.callLater(function() { root.refresh(nextForce) })
             }
         }
     }
@@ -118,39 +143,67 @@ Item {
         command: []
 
         stdout: StdioCollector {
+            id: hooksOut
             waitForEnd: true
-            onStreamFinished: root.applyHooksResult(text)
+            onStreamFinished: root.applyHooksResult(hooksOut.text)
         }
 
         stderr: StdioCollector {
+            id: hooksErr
             waitForEnd: true
-            onStreamFinished: function(text) {
-                if (text && text.trim() !== "")
-                    console.warn("agent-hub/hooks", text.trim())
+            onStreamFinished: {
+                var t = hooksErr.text
+                if (t && t.trim() !== "") {
+                    root._lastHooksStderr = t.trim()
+                    console.warn("agent-hub/hooks", root._lastHooksStderr)
+                }
             }
         }
 
         onExited: function(exitCode, exitStatus) {
             root.hooksBusy = false
+            if (exitCode !== 0) {
+                root.hooksError = root._lastHooksStderr || ("Hooks command exited with code " + exitCode)
+            }
+            if (root._pendingHookAction !== "") {
+                var nextAct = root._pendingHookAction
+                var nextAg = root._pendingHookAgent
+                root._pendingHookAction = ""
+                root._pendingHookAgent = ""
+                Qt.callLater(function() { root.runHooksAction(nextAct, nextAg) })
+            }
         }
     }
 
     function applyHooksResult(content) {
+        var raw = String(content || "").trim()
+        if (!raw)
+            return
         try {
-            var data = JSON.parse(String(content || "{}"))
-            root.hooksInstalled = data.installed === true
-            root.claudeHooksInstalled = data.claudeInstalled === true
-            root.antigravityHooksInstalled = data.antigravityInstalled === true
+            var data = JSON.parse(raw)
+            if (data.installed !== undefined)
+                root.hooksInstalled = data.installed === true
+            if (data.claudeInstalled !== undefined)
+                root.claudeHooksInstalled = data.claudeInstalled === true
+            if (data.antigravityInstalled !== undefined)
+                root.antigravityHooksInstalled = data.antigravityInstalled === true
             root.hooksKnown = true
+            root.hooksError = ""
         } catch (e) {
+            root.hooksError = String(e)
             console.error("agent-hub/hooks", "Failed to parse hooks result:", e)
         }
     }
 
     function runHooksAction(action, agent) {
-        if (hooksProc.running)
+        if (hooksProc.running) {
+            root._pendingHookAction = action
+            root._pendingHookAgent = agent || ""
             return
+        }
         root.hooksBusy = true
+        root.hooksError = ""
+        root._lastHooksStderr = ""
         var cmd = ["python3", root.hooksScriptPath, action]
         if (agent) {
             cmd.push("--agent", agent)
@@ -225,12 +278,16 @@ Item {
     }
 
     function refresh(force) {
-        if (scanner.running)
+        if (scanner.running) {
+            root._pendingRefresh = true
+            if (force === true) root._pendingForce = true
             return
+        }
 
         minRefreshDurationTimer.stop()
         root.refreshStartTime = Date.now()
         root.refreshing = true
+        root._lastScannerStderr = ""
 
         var cmd = ["python3", root.scannerScriptPath]
         if (force === true) {
@@ -240,14 +297,15 @@ Item {
         var enableClaude = (root.settings && root.settings.enableClaude !== undefined) ? Boolean(root.settings.enableClaude) : true
         var enableAgy = (root.settings && root.settings.enableAntigravity !== undefined) ? Boolean(root.settings.enableAntigravity) : true
         var enableCodex = (root.settings && root.settings.enableCodex !== undefined) ? Boolean(root.settings.enableCodex) : true
+        var enableLivePricing = (root.settings && root.settings.enableLivePricing !== undefined) ? Boolean(root.settings.enableLivePricing) : true
 
         if (!enableClaude) cmd.push("--no-claude")
         if (!enableAgy) cmd.push("--no-antigravity")
         if (!enableCodex) cmd.push("--no-codex")
+        if (!enableLivePricing) cmd.push("--offline-pricing")
 
         var enableAlerts = (root.settings && root.settings.enableQuotaAlerts !== undefined) ? Boolean(root.settings.enableQuotaAlerts) : true
         if (enableAlerts) {
-            // Thresholds are percent *left*. quotaAlertThreshold is the pre-1.1 name of the warning level.
             var warnPct = Number(root.settings && root.settings.quotaWarnThreshold !== undefined ? root.settings.quotaWarnThreshold
                         : (root.settings && root.settings.quotaAlertThreshold !== undefined ? root.settings.quotaAlertThreshold : 25))
             var critPct = Number(root.settings && root.settings.quotaCritThreshold !== undefined ? root.settings.quotaCritThreshold : 10)
@@ -260,5 +318,12 @@ Item {
 
         scanner.command = cmd
         scanner.running = true
+    }
+
+    Component.onDestruction: {
+        root._pendingRefresh = false
+        root._pendingHookAction = ""
+        if (scanner.running) scanner.running = false
+        if (hooksProc.running) hooksProc.running = false
     }
 }

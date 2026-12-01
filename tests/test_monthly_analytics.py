@@ -104,8 +104,40 @@ class TestMonthlyAnalytics(unittest.TestCase):
 
             self.assertTrue(cache_file.exists())
 
+    def _make_empty_fixture(self, tmpdir: str):
+        base = Path(tmpdir)
+        claude_dir = base / "claude"
+        agy_dir = base / "gemini"
+        codex_dir = base / "codex"
+        claude_dir.mkdir()
+        agy_dir.mkdir()
+        codex_dir.mkdir()
+        return claude_dir, agy_dir, codex_dir, base / "monthly_cache.json"
+
     def test_schema_contract_with_real_data(self):
-        res = aggregate_monthly(num_days=7)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            claude_dir, agy_dir, codex_dir, cache_file = self._make_empty_fixture(tmpdir)
+            end = dt.date(2026, 10, 10)
+            proj_dir = claude_dir / "projects" / "p1"
+            proj_dir.mkdir(parents=True)
+            (proj_dir / "s1.jsonl").write_text(json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-10-09T12:00:00Z",
+                "message": {
+                    "id": "msg_1",
+                    "model": "claude-3-5-sonnet",
+                    "usage": {"input_tokens": 500, "output_tokens": 100, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 50},
+                },
+            }) + "\n")
+            res = aggregate_monthly(
+                num_days=7,
+                end_date=end,
+                claude_base_dir=claude_dir,
+                antigravity_base_dir=agy_dir,
+                codex_base_dir=codex_dir,
+                cache_path=cache_file,
+                force=True,
+            )
         self.assertEqual(res["schemaVersion"], 1)
         self.assertEqual(len(res["daily"]), 7)
         self.assertEqual(len(res["heatmap"]), 7)
@@ -131,23 +163,40 @@ class TestMonthlyAnalytics(unittest.TestCase):
             self.assertLessEqual(h["intensity"], 4)
 
     def test_multi_period_views(self):
-        for days in (30, 60, 90):
-            res = aggregate_monthly(num_days=days)
-            self.assertEqual(res["schemaVersion"], 1)
-            self.assertEqual(len(res["daily"]), days)
-            self.assertEqual(len(res["heatmap"]), days)
-            self.assertEqual(res["period"]["daysCount"], days)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            claude_dir, agy_dir, codex_dir, cache_file = self._make_empty_fixture(tmpdir)
+            for days in (30, 60, 90):
+                res = aggregate_monthly(
+                    num_days=days,
+                    claude_base_dir=claude_dir,
+                    antigravity_base_dir=agy_dir,
+                    codex_base_dir=codex_dir,
+                    cache_path=cache_file,
+                )
+                self.assertEqual(res["schemaVersion"], 1)
+                self.assertEqual(len(res["daily"]), days)
+                self.assertEqual(len(res["heatmap"]), days)
+                self.assertEqual(res["period"]["daysCount"], days)
 
     def test_custom_date_range_aggregation(self):
-        start = dt.date(2026, 9, 1)
-        end = dt.date(2026, 9, 15)
-        res = aggregate_monthly(start_date=start, end_date=end)
-        self.assertEqual(res["schemaVersion"], 1)
-        self.assertEqual(len(res["daily"]), 15)
-        self.assertEqual(res["period"]["start"], "2026-09-01")
-        self.assertEqual(res["period"]["end"], "2026-09-15")
-        self.assertEqual(res["period"]["daysCount"], 15)
-        self.assertEqual(res["period"]["label"], "Sep 01 – Sep 15, 2026")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            claude_dir, agy_dir, codex_dir, cache_file = self._make_empty_fixture(tmpdir)
+            start = dt.date(2026, 9, 1)
+            end = dt.date(2026, 9, 15)
+            res = aggregate_monthly(
+                start_date=start,
+                end_date=end,
+                claude_base_dir=claude_dir,
+                antigravity_base_dir=agy_dir,
+                codex_base_dir=codex_dir,
+                cache_path=cache_file,
+            )
+            self.assertEqual(res["schemaVersion"], 1)
+            self.assertEqual(len(res["daily"]), 15)
+            self.assertEqual(res["period"]["start"], "2026-09-01")
+            self.assertEqual(res["period"]["end"], "2026-09-15")
+            self.assertEqual(res["period"]["daysCount"], 15)
+            self.assertEqual(res["period"]["label"], "Sep 01 – Sep 15, 2026")
 
 
     def test_antigravity_models_per_step_and_no_double_count(self):

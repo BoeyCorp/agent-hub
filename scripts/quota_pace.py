@@ -24,12 +24,18 @@ Status keys (``paceStatus``)
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import math
 import re
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    from scripts.scanner_common import atomic_write_json, ensure_private_dir, is_placeholder_group
+except ImportError:
+    from scanner_common import atomic_write_json, ensure_private_dir, is_placeholder_group
 
 SHORT_WINDOW_MAX_S = 6 * 3600
 HALF_LIFE_S = 30 * 60
@@ -39,6 +45,7 @@ EARLY_FRACTION = 0.02
 STALE_SAMPLE_S = 3600
 RESET_DROP = 0.05
 SAMPLES_FILE = "quota_pace_samples.json"
+LOCK_FILE = "quota_pace.lock"
 KEEP_SECONDS = 8 * 24 * 3600
 FINE_SECONDS = 3 * 3600
 COARSE_BUCKET_S = 600
@@ -50,8 +57,10 @@ def window_seconds(bucket: dict[str, Any]) -> int | None:
     """Best-effort length of a bucket's limit window in seconds."""
     explicit = bucket.get("windowSeconds")
     try:
-        if explicit and float(explicit) > 0:
-            return int(float(explicit))
+        if explicit is not None and not isinstance(explicit, bool):
+            val = float(explicit)
+            if math.isfinite(val) and val > 0:
+                return int(val)
     except (TypeError, ValueError):
         pass
 
@@ -60,14 +69,18 @@ def window_seconds(bucket: dict[str, Any]) -> int | None:
         return None
     if "month" in text:
         return 30 * 86400
-    if "week" in text or re.search(r"\b7\s*-?\s*d(ay)?s?\b", text):
+    if "week" in text or re.search(r"(?<![a-z0-9])7\s*-?\s*d(ay)?s?\b", text):
         return 7 * 86400
-    m = re.search(r"(\d+)\s*-?\s*h(?:our|r)?s?\b", text)
+    m = re.search(r"(?<![a-z0-9])(\d+)\s*-?\s*h(?:our|r)?s?\b", text)
     if m:
-        return int(m.group(1)) * 3600
-    m = re.search(r"(\d+)\s*-?\s*d(?:ay)?s?\b", text)
+        hours = int(m.group(1))
+        if hours > 0:
+            return hours * 3600
+    m = re.search(r"(?<![a-z0-9])(\d+)\s*-?\s*d(?:ay)?s?\b", text)
     if m:
-        return int(m.group(1)) * 86400
+        days = int(m.group(1))
+        if days > 0:
+            return days * 86400
     if "session" in text:
         return 5 * 3600
     return None
@@ -90,8 +103,12 @@ def parse_reset_epoch(value: Any) -> float | None:
     if not value:
         return None
     try:
-        return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError):
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        ts = parsed.timestamp()
+        return ts if math.isfinite(ts) else None
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -113,11 +130,17 @@ def format_duration(seconds: float) -> str:
 def bucket_used_fraction(bucket: dict[str, Any]) -> float | None:
     rem = bucket.get("remainingFraction")
     try:
-        if rem is not None:
-            return min(1.0, max(0.0, 1.0 - float(rem)))
+        if rem is not None and not isinstance(rem, bool):
+            f = float(rem)
+            if not math.isfinite(f):
+                return None
+            return min(1.0, max(0.0, 1.0 - f))
         pct = bucket.get("usedPercent")
-        if pct is not None:
-            return min(1.0, max(0.0, float(pct) / 100.0))
+        if pct is not None and not isinstance(pct, bool):
+            f = float(pct)
+            if not math.isfinite(f):
+                return None
+            return min(1.0, max(0.0, f / 100.0))
     except (TypeError, ValueError):
         return None
     return None
@@ -125,25 +148,48 @@ def bucket_used_fraction(bucket: dict[str, Any]) -> float | None:
 
 # --- sample history -------------------------------------------------------
 
+def _sanitize_samples(raw_list: Any) -> list[Sample]:
+    if not isinstance(raw_list, list):
+        return []
+    clean: list[Sample] = []
+    for item in raw_list:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        try:
+            ts = float(item[0])
+            used = float(item[1])
+            reset_val = float(item[2])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(ts) and math.isfinite(used) and math.isfinite(reset_val)):
+            continue
+        clean.append([ts, min(1.0, max(0.0, used)), reset_val])
+    clean.sort(key=lambda s: s[0])
+    return clean
+
+
 def load_samples(cache_dir: Path) -> dict[str, list[Sample]]:
     try:
         with open(Path(cache_dir) / SAMPLES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            return {k: v for k, v in data.items() if isinstance(v, list)}
+            return {k: _sanitize_samples(v) for k, v in data.items() if isinstance(v, list)}
     except Exception:
         pass
     return {}
 
 
-def save_samples(cache_dir: Path, store: dict[str, list[Sample]]) -> None:
+def save_samples(cache_dir: Path, store: dict[str, list[Sample]], now: float | None = None) -> None:
     try:
         cache_dir = Path(cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = cache_dir / (SAMPLES_FILE + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(store, f)
-        tmp.replace(cache_dir / SAMPLES_FILE)
+        ensure_private_dir(cache_dir)
+        pruned_store = store
+        if now is not None:
+            pruned_store = {
+                k: v for k, v in store.items()
+                if v and (now - v[-1][0]) <= KEEP_SECONDS
+            }
+        atomic_write_json(cache_dir / SAMPLES_FILE, pruned_store, mode=0o600, allow_nan=False)
     except Exception:
         pass
 
@@ -154,7 +200,7 @@ def _prune(samples: list[Sample], now: float) -> list[Sample]:
     seen: set[int] = set()
     for s in samples:
         age = now - s[0]
-        if age > KEEP_SECONDS:
+        if age > KEEP_SECONDS or age < -60:
             continue
         if age > FINE_SECONDS:
             slot = int(s[0] // COARSE_BUCKET_S)
@@ -167,13 +213,16 @@ def _prune(samples: list[Sample], now: float) -> list[Sample]:
 
 def record_sample(samples: list[Sample], now: float, used: float, reset_epoch: float | None) -> list[Sample]:
     """Append a sample, dropping history from before a window reset."""
+    samples = _sanitize_samples(samples)
     reset_val = float(reset_epoch or 0.0)
+    # Guard against backwards clock skew creating unsorted samples
+    samples = [s for s in samples if s[0] <= now]
     if samples:
         prev = samples[-1]
         reset_moved = reset_val and prev[2] and abs(reset_val - prev[2]) > 600
         if used < prev[1] - RESET_DROP or reset_moved:
             samples = []
-    if samples and now - samples[-1][0] < 20:
+    if samples and 0 <= now - samples[-1][0] < 20:
         samples[-1] = [now, used, reset_val]
     else:
         samples.append([now, used, reset_val])
@@ -214,8 +263,8 @@ def rate_since(samples: list[Sample], now: float, horizon_s: float) -> float | N
 def last_rise_age(samples: list[Sample], now: float) -> float | None:
     """Seconds since usage last increased, or None if it never has in history."""
     for i in range(len(samples) - 1, 0, -1):
-        if samples[i][1] > samples[i - 1][1] + 1e-6:
-            return now - samples[i][0]
+        if samples[i][1] > samples[i - 1][1] + 1e-4:
+            return max(0.0, now - samples[i][0])
     return None
 
 
@@ -245,7 +294,7 @@ def compute_pace(
         "paceRunOutSeconds": None,
         "paceProjectedUsed": None,
     }
-    if used is None:
+    if bucket.get("placeholder") is True or used is None:
         base.update(_result("noPace", "No pace for this limit"))
         return base
 
@@ -258,7 +307,12 @@ def compute_pace(
         base.update(_result("noPace", "No pace for this limit"))
         return base
 
-    remaining_s = max(0.0, reset_epoch - now)
+    raw_remaining = reset_epoch - now
+    if raw_remaining <= 0:
+        base.update(_result("noData", "Reset window elapsed"))
+        return base
+
+    remaining_s = raw_remaining
     elapsed_s = min(float(win_s), max(0.0, win_s - remaining_s))
     elapsed_frac = elapsed_s / win_s
     pace_pct = int(round(elapsed_frac * 100))
@@ -266,7 +320,7 @@ def compute_pace(
     base["paceAhead"] = used > elapsed_frac + 1e-6
     suffix = f" · pace {pace_pct}%"
 
-    if elapsed_frac < EARLY_FRACTION:
+    if elapsed_frac < EARLY_FRACTION and used < 0.05:
         base.update(_result("early", f"Pace starts after {int(EARLY_FRACTION * 100)}% of the window"))
         return base
     if used < 0.005:
@@ -311,6 +365,37 @@ def compute_pace(
     return base
 
 
+def _apply_pace_locked(
+    store: dict[str, list[Sample]],
+    agent_id: str,
+    groups: list[dict[str, Any]],
+    now: float,
+    sample_age_s: float | None,
+) -> bool:
+    changed = False
+    for group in groups:
+        if is_placeholder_group(group):
+            for bucket in group.get("buckets") or []:
+                bucket.update(compute_pace(bucket, [], now, sample_age_s))
+            continue
+        for bucket in group.get("buckets") or []:
+            if bucket.get("placeholder") is True:
+                bucket.update(compute_pace(bucket, [], now, sample_age_s))
+                continue
+            used = bucket_used_fraction(bucket)
+            key = f"{agent_id}|{group.get('name', '')}|{bucket.get('id', '')}"
+            samples = store.get(key, [])
+            if used is not None:
+                reset_epoch = parse_reset_epoch(
+                    bucket.get("resetTime") or bucket.get("resetsAt") or bucket.get("reset_time")
+                )
+                samples = record_sample(samples, now, used, reset_epoch)
+                store[key] = samples
+                changed = True
+            bucket.update(compute_pace(bucket, samples, now, sample_age_s))
+    return changed
+
+
 def apply_pace(
     cache_dir: Path,
     agent_id: str,
@@ -321,19 +406,49 @@ def apply_pace(
     """Record samples for every bucket in ``groups`` and attach pace fields in place."""
     if not groups:
         return
+    apply_pace_all(cache_dir, {agent_id: groups}, now=now, sample_age_by_agent={agent_id: sample_age_s})
+
+
+def apply_pace_all(
+    cache_dir: Path,
+    groups_by_agent: dict[str, list[dict[str, Any]]],
+    now: float | None = None,
+    sample_age_by_agent: dict[str, float | None] | None = None,
+) -> None:
+    """Batch-apply pace across multiple agents with a single locked read/write cycle."""
+    if not any(groups_by_agent.values()):
+        return
     now = time.time() if now is None else now
-    store = load_samples(cache_dir)
-    changed = False
-    for group in groups:
-        for bucket in group.get("buckets") or []:
-            used = bucket_used_fraction(bucket)
-            key = f"{agent_id}|{group.get('name', '')}|{bucket.get('id', '')}"
-            samples = store.get(key, [])
-            if used is not None:
-                reset_epoch = parse_reset_epoch(bucket.get("resetTime") or bucket.get("resetsAt"))
-                samples = record_sample(samples, now, used, reset_epoch)
-                store[key] = samples
+    cache_dir = Path(cache_dir)
+    ensure_private_dir(cache_dir)
+    sample_age_by_agent = sample_age_by_agent or {}
+
+    lock_fd = None
+    locked = False
+    try:
+        lock_fd = open(cache_dir / LOCK_FILE, "a+", encoding="utf-8")
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        locked = True
+    except OSError:
+        if lock_fd is not None:
+            lock_fd.close()
+            lock_fd = None
+
+    try:
+        store = load_samples(cache_dir)
+        changed = False
+        for agent_id, groups in groups_by_agent.items():
+            if not groups:
+                continue
+            if _apply_pace_locked(store, agent_id, groups, now, sample_age_by_agent.get(agent_id)):
                 changed = True
-            bucket.update(compute_pace(bucket, samples, now, sample_age_s))
-    if changed:
-        save_samples(cache_dir, store)
+        if changed:
+            save_samples(cache_dir, store, now=now)
+    finally:
+        if lock_fd is not None:
+            try:
+                if locked:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                lock_fd.close()
+            except Exception:
+                pass

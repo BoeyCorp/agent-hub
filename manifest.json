@@ -32,6 +32,7 @@
       "enableClaude": true,
       "enableAntigravity": true,
       "enableCodex": true,
+      "enableLivePricing": true,
       "quotaWarnThreshold": 25,
       "quotaCritThreshold": 10,
       "limitDisplay": "left",
@@ -224,6 +225,12 @@
         "key": "enableCodex",
         "type": "boolean",
         "label": "Enable OpenAI Codex integration",
+        "defaultValue": true
+      },
+      {
+        "key": "enableLivePricing",
+        "type": "boolean",
+        "label": "Fetch daily model prices (OpenRouter / LiteLLM)",
         "defaultValue": true
       }
     ]

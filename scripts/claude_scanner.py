@@ -19,8 +19,9 @@ from typing import Any
 
 try:
     import pricing
+    import scanner_common
 except ImportError:
-    from scripts import pricing
+    from scripts import pricing, scanner_common  # type: ignore[no-redef]
 
 
 def default_base_dir() -> Path:
@@ -32,65 +33,26 @@ def expand_path(value: str) -> Path:
 
 
 def date_string(value: dt.date) -> str:
-    return value.strftime("%Y-%m-%d")
+    return scanner_common.date_string(value)
 
 
 def sanitize_plain_text(val: Any, max_len: int = 250) -> str:
     """Sanitize arbitrary strings to safe plain-text by stripping control chars and truncating."""
-    if val is None:
-        return ""
-    text = str(val)
-    # Remove null bytes and non-printable control characters
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", text)
-    # Collapse whitespace and newlines to a single space
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:max_len]
+    return scanner_common.sanitize_plain_text(val, max_len=max_len)
 
 
 def recent_date_strings() -> list[str]:
-    today = dt.datetime.now().date()
-    return [date_string(today - dt.timedelta(days=offset)) for offset in range(6, -1, -1)]
-
-
-_MS_EPOCH_THRESHOLD = 10_000_000_000  # Timestamps above this are assumed milliseconds
+    return scanner_common.recent_date_strings(7)
 
 
 def normalize_timestamp_seconds(value: Any) -> float:
     """Normalize a timestamp value (epoch seconds or ms) to epoch seconds."""
-    if value is None:
-        return 0.0
-    try:
-        v = float(value)
-        return v / 1000.0 if v > _MS_EPOCH_THRESHOLD else v
-    except (TypeError, ValueError):
-        return 0.0
+    sec = scanner_common.normalize_timestamp_seconds(value)
+    return sec if sec is not None else 0.0
 
 
 def local_date_from_timestamp(value: Any) -> str:
-    if value is None:
-        return date_string(dt.datetime.now().date())
-    if isinstance(value, (int, float)):
-        try:
-            seconds = normalize_timestamp_seconds(value)
-            return date_string(dt.datetime.fromtimestamp(seconds).date())
-        except Exception:
-            return date_string(dt.datetime.now().date())
-    raw = str(value).strip()
-    if not raw:
-        return date_string(dt.datetime.now().date())
-    try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if parsed.tzinfo is not None:
-            parsed = parsed.astimezone()
-        return date_string(parsed.date())
-    except Exception:
-        pass
-    try:
-        clean = raw.split(".")[0]
-        parsed = dt.datetime.fromisoformat(clean)
-        return date_string(parsed.date())
-    except Exception:
-        return date_string(dt.datetime.now().date())
+    return scanner_common.local_date_from_timestamp(value)
 
 
 def read_configured_model(base_dir: Path | None = None) -> str:
@@ -107,6 +69,9 @@ def read_configured_model(base_dir: Path | None = None) -> str:
                             return sanitize_plain_text(m.strip(), 80)
             except Exception:
                 pass
+    return "Claude (Default)"
+
+
 def estimate_claude_token_cost(
     model: str,
     input_tokens: int,
@@ -138,6 +103,11 @@ def empty_result(base_dir: Path | None = None) -> dict[str, Any]:
         "todayTotalTokens": 0,
         "todayTokenCost": 0.0,
         "todayTokensByModel": {},
+        "todayCacheReadTokens": 0,
+        "todayCacheCreationTokens": 0,
+        "todayInputTokens": 0,
+        "todayOutputTokens": 0,
+        "todayCacheHitRate": 0.0,
         "recentDays": [{"date": day, "messageCount": 0, "prompts": 0, "steps": 0} for day in recent_dates],
         "totalPrompts": 0,
         "totalSessions": 0,
@@ -282,7 +252,10 @@ def is_claude_process(pid: Any, expected_proc_start: Any = None) -> bool:
     # Fallback for non-Linux or systems where /proc isn't mounted
     if not Path("/proc").exists():
         try:
-            out = subprocess.check_output(["ps", "-p", str(pid_int), "-o", "comm="], stderr=subprocess.DEVNULL, text=True).strip().lower()
+            out = subprocess.check_output(
+                ["ps", "-p", str(pid_int), "-o", "comm="],
+                stderr=subprocess.DEVNULL, text=True, timeout=2.0,
+            ).strip().lower()
             if "claude" in out:
                 return True
         except Exception:
@@ -291,8 +264,21 @@ def is_claude_process(pid: Any, expected_proc_start: Any = None) -> bool:
     return False
 
 
+def _pid_definitely_dead(pid: Any) -> bool:
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return True
+        os.kill(pid_int, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OSError, TypeError, ValueError):
+        return False
+
+
 def read_active_sessions(sessions_dir: Path) -> dict[str, dict[str, Any]]:
-    """Read ~/.claude/sessions/*.json, pruning entries whose pid is no longer alive or belongs to another process."""
+    """Read ~/.claude/sessions/*.json, pruning entries whose pid has definitely exited."""
     active: dict[str, dict[str, Any]] = {}
     if not sessions_dir.exists():
         return active
@@ -313,16 +299,158 @@ def read_active_sessions(sessions_dir: Path) -> dict[str, dict[str, Any]]:
 
         proc_start = data.get("procStart")
         if not is_claude_process(pid, proc_start):
-            # Stale session file left behind by a process that exited uncleanly or had its PID recycled
-            try:
-                p.unlink()
-            except Exception:
-                pass
+            # Only unlink when the PID is definitely dead (never on PermissionError or unknown wrapper)
+            if _pid_definitely_dead(pid):
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
             continue
 
         active[sid] = data
 
     return active
+
+
+def _claude_transcript_is_busy(tpath: Path, now_ts: float) -> bool:
+    """Return True if the tail of a Claude JSONL transcript indicates an in-flight turn."""
+    try:
+        st = tpath.stat()
+        if 0 <= now_ts - st.st_mtime <= 8.0:
+            return True
+        if st.st_size == 0:
+            return False
+        read_size = min(st.st_size, 65536)
+        with open(tpath, "rb") as f:
+            f.seek(st.st_size - read_size)
+            chunk = f.read(read_size).decode("utf-8", errors="replace")
+        for line in reversed(chunk.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            etype = entry.get("type")
+            if etype == "user":
+                return True
+            if etype == "assistant":
+                msg = entry.get("message") or {}
+                if isinstance(msg, dict):
+                    if msg.get("stop_reason") == "tool_use":
+                        return True
+                    content = msg.get("content")
+                    if isinstance(content, list) and any(
+                        isinstance(x, dict) and x.get("type") == "tool_use" for x in content
+                    ):
+                        return True
+                return False
+            if etype == "progress":
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def detect_running_claude_sdk_sessions(
+    projects_dir: Path,
+    existing_active: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Detect active headless/SDK Claude processes (e.g. T3 Code) that don't write ~/.claude/sessions/*.json."""
+    discovered: dict[str, dict[str, Any]] = {}
+    if not Path("/proc").exists():
+        return discovered
+
+    known_pids: set[int] = set()
+    for info in existing_active.values():
+        try:
+            known_pids.add(int(info.get("pid") or 0))
+        except (TypeError, ValueError):
+            pass
+
+    self_pid = os.getpid()
+    now_ts = time.time()
+    skip_subcmds = {"auth", "doctor", "install", "update", "mcp", "config", "migrate-installer"}
+
+    # Index recent project transcripts by sessionId for fast lookup
+    transcript_by_sid: dict[str, Path] = {}
+    if projects_dir.exists():
+        try:
+            for tf in projects_dir.glob("*/*.jsonl"):
+                transcript_by_sid[tf.stem] = tf
+        except OSError:
+            pass
+
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid == self_pid or pid in known_pids:
+                    continue
+                if not is_claude_process(pid):
+                    continue
+                try:
+                    raw = Path(f"/proc/{entry.name}/cmdline").read_bytes()
+                except OSError:
+                    continue
+                argv = [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+                if not argv:
+                    continue
+                # Ignore one-shot utility/quota invocations like `claude -p /usage`, `--version`, `auth`, etc.
+                args_low = [a.lower() for a in argv[1:]]
+                if any(a in ("--version", "-v", "--help", "-h", "/usage") for a in args_low):
+                    continue
+                if args_low and args_low[0] in skip_subcmds:
+                    continue
+                is_stream_sdk = ("--output-format" in args_low and "stream-json" in args_low) or (
+                    "--input-format" in args_low and "stream-json" in args_low
+                )
+                if not is_stream_sdk and ("-p" in args_low or "--print" in args_low):
+                    continue
+
+                sid = ""
+                i = 1
+                while i < len(argv):
+                    a = argv[i]
+                    if a in ("--resume", "-r", "--session-id") and i + 1 < len(argv):
+                        cand = sanitize_plain_text(argv[i + 1], 100)
+                        if cand and not cand.startswith("-"):
+                            sid = cand
+                        i += 2
+                        continue
+                    if a.startswith("--resume="):
+                        sid = sanitize_plain_text(a.split("=", 1)[1], 100)
+                    elif a.startswith("--session-id="):
+                        sid = sanitize_plain_text(a.split("=", 1)[1], 100)
+                    i += 1
+
+                cwd = ""
+                try:
+                    cwd = sanitize_plain_text(os.readlink(f"/proc/{entry.name}/cwd"), 300)
+                except OSError:
+                    pass
+
+                tpath = transcript_by_sid.get(sid) if sid else None
+                if not sid:
+                    sid = f"claude-pid-{pid}"
+                if sid in existing_active or sid in discovered:
+                    continue
+
+                is_busy = _claude_transcript_is_busy(tpath, now_ts) if tpath else False
+                discovered[sid] = {
+                    "sessionId": sid,
+                    "pid": pid,
+                    "cwd": cwd,
+                    "status": "busy" if is_busy else "idle",
+                    "source": "sdk",
+                }
+    except OSError:
+        pass
+
+    return discovered
 
 
 def kill_session(sid: str, base_dir: Path) -> bool:
@@ -356,22 +484,46 @@ def kill_session(sid: str, base_dir: Path) -> bool:
     return False
 
 
+TRANSCRIPT_CACHE_VERSION = 3
+
+
+def _extract_claude_user_prompt_text(content: Any) -> str:
+    """Extract human prompt text from Claude user message content (ignoring tool_result blocks)."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        has_tool_result = False
+        for item in content:
+            if isinstance(item, dict):
+                itype = item.get("type")
+                if itype == "tool_result":
+                    has_tool_result = True
+                elif itype == "text" and isinstance(item.get("text"), str):
+                    txt = item["text"].strip()
+                    if txt:
+                        parts.append(txt)
+        if parts and not has_tool_result:
+            return " ".join(parts)
+    return ""
+
+
 def parse_transcripts(
     projects_dir: Path,
     today_str: str = "",
     recent_dates: list[str] | None = None,
     default_model: str = "Claude (Default)",
     base_dir: Path | None = None
-) -> tuple[Counter, dict[str, dict[str, Any]], list[dict[str, Any]], str, dict[str, int], dict[str, float]]:
-    """Parse ~/.claude/projects/*/*.jsonl session transcripts.
-
-    Returns (tool_counter, formatted_models, model_list, latest_model,
-             session_step_counts, session_token_totals).
-    """
+) -> tuple[Counter, dict[str, dict[str, Any]], list[dict[str, Any]], str, dict[str, int], dict[str, float], dict[str, Any]]:
+    """Parse ~/.claude/projects/*/*.jsonl session transcripts with date-keyed incremental caching."""
+    default_model = default_model or "Claude (Default)"
     tool_counter: Counter = Counter()
     models_stats: dict[str, dict[str, Any]] = {}
     latest_model = default_model
     session_step_counts: dict[str, int] = {}
+    session_cwds: dict[str, str] = {}
+    session_prompts: dict[str, dict[str, Any]] = {}
+    daily_steps_total: Counter = Counter()
     today_tokens_by_model: dict[str, float] = {}
     today_cache_read_tokens: int = 0
     today_cache_creation_tokens: int = 0
@@ -384,80 +536,108 @@ def parse_transcripts(
         extra_empty = {
             "todayCacheReadTokens": 0,
             "todayCacheCreationTokens": 0,
+            "todayInputTokens": 0,
+            "todayOutputTokens": 0,
             "todayCacheHitRate": 0.0,
             "todayTokenCost": 0.0,
-            "sessionSubagents": {}
+            "sessionSubagents": {},
+            "sessionCwds": {},
+            "sessionPrompts": {},
+            "dailySteps": {},
         }
         return tool_counter, models_stats, [], latest_model, session_step_counts, today_tokens_by_model, extra_empty
 
     recent_dates_set = set(recent_dates) if recent_dates else set()
 
-    # Load incremental transcript stats cache (keyed by file path)
+    # Load date-keyed incremental transcript stats cache
     cache_file = (base_dir / "cache" / "claude_usage_transcript_cache.json") if base_dir else None
+    prices_ver = pricing.version()
     cache: dict[str, Any] = {}
     if cache_file and cache_file.exists():
         try:
             with open(cache_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    cache = loaded
+            if (
+                isinstance(loaded, dict)
+                and loaded.get("_version") == TRANSCRIPT_CACHE_VERSION
+                and loaded.get("_pricesVersion") == prices_ver
+                and isinstance(loaded.get("files"), dict)
+            ):
+                cache = loaded["files"]
         except Exception:
             cache = {}
 
     cache_dirty = False
+    seen_file_keys: set[str] = set()
 
     try:
-        transcript_files = list(projects_dir.glob("*/*.jsonl"))
-        transcript_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        file_entries: list[tuple[float, int, Path]] = []
+        for p in projects_dir.glob("*/*.jsonl"):
+            try:
+                st = p.stat()
+                file_entries.append((st.st_mtime, st.st_size, p))
+            except OSError:
+                continue
+        file_entries.sort(key=lambda item: item[0], reverse=True)
 
         found_latest_model = False
 
-        for p in transcript_files:
+        for mtime, size, p in file_entries:
             conv_id = sanitize_plain_text(p.stem, 100)
             file_key = str(p)
-            try:
-                st = p.stat()
-                mtime = st.st_mtime
-                size = st.st_size
-            except Exception:
-                continue
+            seen_file_keys.add(file_key)
 
             cached_entry = cache.get(file_key)
             if (
-                cached_entry
+                isinstance(cached_entry, dict)
                 and cached_entry.get("mtime") == mtime
                 and cached_entry.get("size") == size
-                and "today_cache_read" in cached_entry
+                and "tokens_by_date" in cached_entry
             ):
                 entry_tools = cached_entry.get("tools", {})
-                entry_model = cached_entry.get("model", default_model)
+                entry_model = cached_entry.get("model") or default_model
                 steps_by_date = cached_entry.get("steps_by_date", {})
                 prompts_by_date = cached_entry.get("prompts_by_date", {})
-                total_steps = cached_entry.get("total_steps", 0)
-                total_prompts = cached_entry.get("total_prompts", 0)
-                today_tokens = cached_entry.get("today_tokens", 0)
-                file_cache_read = cached_entry.get("today_cache_read", 0)
-                file_cache_create = cached_entry.get("today_cache_create", 0)
-                file_in_tokens = cached_entry.get("today_input", 0)
-                file_out_tokens = cached_entry.get("today_output", 0)
-                file_is_subagent = cached_entry.get("is_subagent", False)
+                total_steps = int(cached_entry.get("total_steps", 0))
+                total_prompts = int(cached_entry.get("total_prompts", 0))
+                tokens_by_date = cached_entry.get("tokens_by_date", {})
+                input_by_date = cached_entry.get("input_by_date", {})
+                output_by_date = cached_entry.get("output_by_date", {})
+                cache_read_by_date = cached_entry.get("cache_read_by_date", {})
+                cache_create_by_date = cached_entry.get("cache_create_by_date", {})
+                cost_by_date = cached_entry.get("cost_by_date", {})
+                model_tokens_by_date = cached_entry.get("model_tokens_by_date", {})
+                file_cwd = cached_entry.get("cwd", "")
+                file_first_prompt = cached_entry.get("first_prompt", "")
+                file_last_prompt = cached_entry.get("last_prompt", "")
+                file_is_subagent = bool(cached_entry.get("is_subagent", False))
                 file_subagent_name = cached_entry.get("subagent_name", "")
                 file_parent_conv_id = cached_entry.get("parent_conv_id", "")
             else:
                 entry_tools = Counter()
                 entry_model = default_model
-                steps_by_date: Counter = Counter()
-                prompts_by_date: Counter = Counter()
+                steps_by_date = Counter()
+                prompts_by_date = Counter()
                 total_steps = 0
                 total_prompts = 0
-                today_tokens = 0
-                file_cache_read = 0
-                file_cache_create = 0
-                file_in_tokens = 0
-                file_out_tokens = 0
+                tokens_by_date = Counter()
+                input_by_date = Counter()
+                output_by_date = Counter()
+                cache_read_by_date = Counter()
+                cache_create_by_date = Counter()
+                cost_by_date: dict[str, float] = {}
+                model_tokens_by_date: dict[str, dict[str, int]] = {}
+                file_cwd = ""
+                file_first_prompt = ""
+                file_last_prompt = ""
                 file_is_subagent = False
                 file_subagent_name = ""
                 file_parent_conv_id = ""
+
+                # Deduplicate streaming assistant chunks sharing the same message.id
+                msg_chunks: dict[str, tuple[str, str, int, int, int, int]] = {}
+                unkeyed_turns: list[tuple[str, str, int, int, int, int]] = []
+                seen_tool_use_ids: set[str] = set()
 
                 try:
                     with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -469,6 +649,9 @@ def parse_transcripts(
                                 entry = json.loads(line)
                             except Exception:
                                 continue
+
+                            if not file_cwd and isinstance(entry.get("cwd"), str) and entry["cwd"].strip():
+                                file_cwd = sanitize_plain_text(entry["cwd"], 300)
 
                             entry_type = entry.get("type")
                             message = entry.get("message") or {}
@@ -483,86 +666,133 @@ def parse_transcripts(
                                     file_parent_conv_id = sanitize_plain_text(entry.get("parentSessionId"), 100)
 
                             if entry_type == "assistant" and isinstance(message, dict):
-                                total_steps += 1
-                                steps_by_date[entry_day] += 1
-
                                 m = message.get("model")
                                 if m and isinstance(m, str):
-                                    entry_model = sanitize_plain_text(m, 80)
+                                    clean_m = sanitize_plain_text(m, 80)
+                                    if clean_m and clean_m != "<synthetic>":
+                                        entry_model = clean_m
+                                    turn_model = clean_m or entry_model
+                                else:
+                                    turn_model = entry_model
 
                                 content = message.get("content") or []
                                 if isinstance(content, list):
                                     for item in content:
                                         if isinstance(item, dict) and item.get("type") == "tool_use":
+                                            tu_id = item.get("id")
+                                            if isinstance(tu_id, str) and tu_id:
+                                                if tu_id in seen_tool_use_ids:
+                                                    continue
+                                                seen_tool_use_ids.add(tu_id)
                                             fn_name = sanitize_plain_text(item.get("name") or "", 80)
                                             if fn_name:
                                                 entry_tools[fn_name] += 1
 
-                                usage = message.get("usage") or {}
-                                if isinstance(usage, dict) and entry_day == today_str:
-                                    u_in = int(usage.get("input_tokens") or 0)
-                                    u_out = int(usage.get("output_tokens") or 0)
-                                    u_create = int(usage.get("cache_creation_input_tokens") or 0)
-                                    u_read = int(usage.get("cache_read_input_tokens") or 0)
-                                    file_in_tokens += u_in
-                                    file_out_tokens += u_out
-                                    file_cache_create += u_create
-                                    file_cache_read += u_read
-                                    today_tokens += (u_in + u_out + u_create + u_read)
+                                usage = message.get("usage")
+                                u_in = scanner_common.safe_int(usage.get("input_tokens"), 0) if isinstance(usage, dict) else 0
+                                u_out = scanner_common.safe_int(usage.get("output_tokens"), 0) if isinstance(usage, dict) else 0
+                                u_create = scanner_common.safe_int(usage.get("cache_creation_input_tokens"), 0) if isinstance(usage, dict) else 0
+                                u_read = scanner_common.safe_int(usage.get("cache_read_input_tokens"), 0) if isinstance(usage, dict) else 0
+
+                                msg_id = message.get("id")
+                                if isinstance(msg_id, str) and msg_id:
+                                    msg_chunks[msg_id] = (entry_day, turn_model, u_in, u_out, u_create, u_read)
+                                else:
+                                    unkeyed_turns.append((entry_day, turn_model, u_in, u_out, u_create, u_read))
 
                             elif entry_type == "user" and isinstance(message, dict):
-                                content = message.get("content")
-                                if isinstance(content, str) and not entry.get("isMeta"):
-                                    total_prompts += 1
-                                    prompts_by_date[entry_day] += 1
+                                if not entry.get("isMeta") and not entry.get("isSidechain"):
+                                    p_txt = _extract_claude_user_prompt_text(message.get("content"))
+                                    if p_txt:
+                                        total_prompts += 1
+                                        if entry_day:
+                                            prompts_by_date[entry_day] += 1
+                                        clean_p = sanitize_plain_text(p_txt, 250)
+                                        if clean_p:
+                                            if not file_first_prompt:
+                                                file_first_prompt = clean_p[:150]
+                                            file_last_prompt = clean_p
                 except Exception:
                     continue
+
+                for entry_day, turn_model, u_in, u_out, u_create, u_read in list(msg_chunks.values()) + unkeyed_turns:
+                    total_steps += 1
+                    tot = u_in + u_out + u_create + u_read
+                    if entry_day:
+                        steps_by_date[entry_day] += 1
+                        if tot > 0:
+                            input_by_date[entry_day] += u_in
+                            output_by_date[entry_day] += u_out
+                            cache_create_by_date[entry_day] += u_create
+                            cache_read_by_date[entry_day] += u_read
+                            tokens_by_date[entry_day] += tot
+                            day_models = model_tokens_by_date.setdefault(entry_day, {})
+                            day_models[turn_model] = day_models.get(turn_model, 0) + tot
+                            cost_by_date[entry_day] = cost_by_date.get(entry_day, 0.0) + estimate_claude_token_cost(
+                                turn_model, u_in, u_out, u_read, u_create
+                            )
 
                 cache[file_key] = {
                     "mtime": mtime,
                     "size": size,
                     "model": entry_model,
+                    "cwd": file_cwd,
+                    "first_prompt": file_first_prompt,
+                    "last_prompt": file_last_prompt,
                     "tools": dict(entry_tools),
                     "steps_by_date": dict(steps_by_date),
                     "prompts_by_date": dict(prompts_by_date),
                     "total_steps": total_steps,
                     "total_prompts": total_prompts,
-                    "today_tokens": today_tokens,
-                    "today_cache_read": file_cache_read,
-                    "today_cache_create": file_cache_create,
-                    "today_input": file_in_tokens,
-                    "today_output": file_out_tokens,
+                    "tokens_by_date": dict(tokens_by_date),
+                    "input_by_date": dict(input_by_date),
+                    "output_by_date": dict(output_by_date),
+                    "cache_read_by_date": dict(cache_read_by_date),
+                    "cache_create_by_date": dict(cache_create_by_date),
+                    "cost_by_date": cost_by_date,
+                    "model_tokens_by_date": model_tokens_by_date,
                     "is_subagent": file_is_subagent,
                     "subagent_name": file_subagent_name,
-                    "parent_conv_id": file_parent_conv_id
+                    "parent_conv_id": file_parent_conv_id,
                 }
                 cache_dirty = True
 
             session_step_counts[conv_id] = total_steps
-            today_cache_read_tokens += file_cache_read
-            today_cache_creation_tokens += file_cache_create
-            today_input_tokens += file_in_tokens
-            today_output_tokens += file_out_tokens
-            today_token_cost += estimate_claude_token_cost(
-                entry_model, file_in_tokens, file_out_tokens, file_cache_read, file_cache_create
-            )
+            if file_cwd:
+                session_cwds[conv_id] = file_cwd
+            if prompts_by_date or file_first_prompt or file_last_prompt:
+                session_prompts[conv_id] = {
+                    "first": file_first_prompt,
+                    "last": file_last_prompt,
+                    "byDate": {str(k): int(v) for k, v in prompts_by_date.items() if k and int(v) > 0},
+                    "total": int(total_prompts),
+                }
+            for d_k, s_cnt in steps_by_date.items():
+                daily_steps_total[d_k] += int(s_cnt)
+
+            if today_str:
+                today_cache_read_tokens += int(cache_read_by_date.get(today_str, 0))
+                today_cache_creation_tokens += int(cache_create_by_date.get(today_str, 0))
+                today_input_tokens += int(input_by_date.get(today_str, 0))
+                today_output_tokens += int(output_by_date.get(today_str, 0))
+                today_token_cost += float(cost_by_date.get(today_str, 0.0))
+                for m_k, m_tok in (model_tokens_by_date.get(today_str) or {}).items():
+                    today_tokens_by_model[m_k] = today_tokens_by_model.get(m_k, 0) + int(m_tok)
+
             if file_is_subagent:
                 session_subagents[conv_id] = {
                     "isSubagent": True,
                     "agentName": file_subagent_name,
-                    "parentConversationId": file_parent_conv_id
+                    "parentConversationId": file_parent_conv_id,
                 }
 
-            # Track latest model from most recently modified file
             if not found_latest_model and entry_model:
                 latest_model = entry_model
                 found_latest_model = True
 
-            # Aggregate tool counts
             for fn_name, cnt in entry_tools.items():
                 tool_counter[fn_name] += cnt
 
-            # Aggregate model stats
             if entry_model not in models_stats:
                 models_stats[entry_model] = {
                     "name": entry_model,
@@ -574,7 +804,7 @@ def parse_transcripts(
                     "weekSteps": 0,
                     "sessions": set(),
                     "todaySessions": set(),
-                    "weekSessions": set()
+                    "weekSessions": set(),
                 }
 
             models_stats[entry_model]["steps"] += total_steps
@@ -595,20 +825,25 @@ def parse_transcripts(
             if week_s > 0 or week_p > 0:
                 models_stats[entry_model]["weekSessions"].add(conv_id)
 
-            if today_tokens:
-                today_tokens_by_model[entry_model] = today_tokens_by_model.get(entry_model, 0) + today_tokens
-
     except Exception:
         pass
 
-    # Save cache if updated
+    # Evict deleted files and save cache atomically
+    stale_keys = [k for k in cache if k not in seen_file_keys]
+    if stale_keys:
+        for k in stale_keys:
+            cache.pop(k, None)
+        cache_dirty = True
+
     if cache_dirty and cache_file:
         try:
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_c = cache_file.with_suffix(".tmp")
-            with open(tmp_c, "w", encoding="utf-8") as f:
-                json.dump(cache, f)
-            tmp_c.replace(cache_file)
+            scanner_common.ensure_private_dir(cache_file.parent)
+            scanner_common.atomic_write_json(
+                cache_file,
+                {"_version": TRANSCRIPT_CACHE_VERSION, "_pricesVersion": prices_ver, "files": cache},
+                mode=0o600,
+                allow_nan=False,
+            )
         except Exception:
             pass
 
@@ -662,7 +897,10 @@ def parse_transcripts(
         "todayOutputTokens": today_output_tokens,
         "todayCacheHitRate": today_cache_hit_rate,
         "todayTokenCost": round(today_token_cost, 4),
-        "sessionSubagents": session_subagents
+        "sessionSubagents": session_subagents,
+        "sessionCwds": session_cwds,
+        "sessionPrompts": session_prompts,
+        "dailySteps": dict(daily_steps_total),
     }
 
     return tool_counter, formatted_models, model_list, latest_model, session_step_counts, today_tokens_by_model, extra_stats
@@ -670,32 +908,7 @@ def parse_transcripts(
 
 def group_session_hierarchy(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group subagent sessions hierarchically directly under their parent sessions."""
-    if not sessions:
-        return []
-
-    by_id = {s["conversationId"]: s for s in sessions if s.get("conversationId")}
-    parent_to_children: dict[str, list[dict[str, Any]]] = {}
-    standalone: list[dict[str, Any]] = []
-
-    for s in sessions:
-        parent_id = s.get("parentConversationId")
-        if s.get("isSubagent") and parent_id and parent_id in by_id:
-            parent_to_children.setdefault(parent_id, []).append(s)
-        else:
-            standalone.append(s)
-
-    result: list[dict[str, Any]] = []
-    for s in standalone:
-        result.append(s)
-        cid = s.get("conversationId")
-        if cid and cid in parent_to_children:
-            for child in parent_to_children[cid]:
-                child_copy = dict(child)
-                child_copy["indent"] = 1
-                child_copy["isSubagent"] = True
-                result.append(child_copy)
-
-    return result
+    return scanner_common.group_session_hierarchy(sessions)
 
 
 def format_hours_duration(hours: float) -> str:
@@ -725,6 +938,8 @@ def compute_bucket_forecast(rem_pct: float, burn_rate: float, reset_time_str: st
     if reset_time_str:
         try:
             reset_dt = dt.datetime.fromisoformat(reset_time_str.replace("Z", "+00:00"))
+            if reset_dt.tzinfo is None:
+                reset_dt = reset_dt.replace(tzinfo=dt.timezone.utc)
             now_dt = dt.datetime.now(dt.timezone.utc)
             hours_until_reset = max(0.0, (reset_dt - now_dt).total_seconds() / 3600.0)
         except Exception:
@@ -761,18 +976,19 @@ def compute_bucket_forecast(rem_pct: float, burn_rate: float, reset_time_str: st
     return burn_text, forecast_text, status
 
 
-def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> dict[str, float]:
-    """Record timestamped snapshot of quota fractions and calculate hourly burn rates per bucket."""
+def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]], record_new: bool = False) -> dict[str, float]:
+    """Read timestamped quota snapshots, optionally record a fresh sample, and calculate hourly burn rates."""
     now = time.time()
     snapshots_path = base_dir / "cache" / "claude_usage_quota_snapshots.json"
-    snapshots_path.parent.mkdir(parents=True, exist_ok=True)
 
     current_snapshot = {}
     for g in raw_groups:
         for b in g.get("buckets", []):
             b_id = sanitize_plain_text(b.get("id", ""), 50)
             if b_id:
-                rem_frac = float(b.get("remaining_fraction", 1.0))
+                rem_frac = scanner_common.safe_float(b.get("remaining_fraction"), 1.0)
+                if rem_frac is None:
+                    rem_frac = 1.0
                 current_snapshot[b_id] = round(min(1.0, max(0.0, rem_frac)), 4)
 
     if not current_snapshot:
@@ -784,26 +1000,21 @@ def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> 
             with open(snapshots_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, list):
-                    # Retain snapshots from the last 48 hours
                     cutoff = now - 48 * 3600
-                    snapshots = [s for s in data if isinstance(s, dict) and s.get("timestamp", 0) > cutoff]
+                    snapshots = [s for s in data if isinstance(s, dict) and float(s.get("timestamp", 0)) > cutoff]
         except Exception:
             snapshots = []
 
-    # If the last snapshot is very recent (< 60s), update it in place; otherwise append
-    if snapshots and (now - snapshots[-1].get("timestamp", 0) < 60):
-        snapshots[-1]["buckets"] = current_snapshot
-    else:
-        snapshots.append({"timestamp": now, "buckets": current_snapshot})
-
-    # Save snapshots (capped at 120 items)
-    try:
-        tmp_snap = snapshots_path.with_suffix(".tmp")
-        with open(tmp_snap, "w", encoding="utf-8") as f:
-            json.dump(snapshots[-120:], f)
-        tmp_snap.replace(snapshots_path)
-    except Exception:
-        pass
+    if record_new or not snapshots:
+        if snapshots and (0 <= now - float(snapshots[-1].get("timestamp", 0)) < 60):
+            snapshots[-1]["buckets"] = current_snapshot
+        else:
+            snapshots.append({"timestamp": now, "buckets": current_snapshot})
+        try:
+            scanner_common.ensure_private_dir(snapshots_path.parent)
+            scanner_common.atomic_write_json(snapshots_path, snapshots[-120:], mode=0o600, allow_nan=False)
+        except Exception:
+            pass
 
     # Compute burn rate per bucket (% used per hour)
     burn_rates: dict[str, float] = {}
@@ -811,23 +1022,22 @@ def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> 
         baseline_snap = None
         best_delta_t = 0.0
 
-        for s in reversed(snapshots[:-1]):
-            t_diff = now - s.get("timestamp", 0)
-            if t_diff < 180:  # less than 3 minutes, too noisy
+        for s in reversed(snapshots):
+            t_diff = now - float(s.get("timestamp", 0))
+            if t_diff < 180:
                 continue
-            prev_frac = s.get("buckets", {}).get(b_id)
+            prev_frac = (s.get("buckets") or {}).get(b_id)
             if prev_frac is None:
                 continue
-            # If a reset occurred (previous remaining was noticeably lower than current), stop traversing back
             if prev_frac < current_frac - 0.05:
                 break
             baseline_snap = s
             best_delta_t = t_diff
-            if 3600 <= t_diff <= 7200:  # ideal ~1 hour baseline
+            if t_diff >= 3600:
                 break
 
         burn_rate = 0.0
-        if baseline_snap and best_delta_t >= 300:  # minimum 5 minutes of separation
+        if baseline_snap and best_delta_t >= 300:
             prev_frac = baseline_snap.get("buckets", {}).get(b_id, current_frac)
             frac_used = max(0.0, prev_frac - current_frac)
             hours = best_delta_t / 3600.0
@@ -878,17 +1088,19 @@ def record_quota_failure(base_dir: Path, error_msg: str = "") -> float:
     backoff_seconds = min(300.0, 30.0 * (2.0 ** min(count - 1, 4)))
     next_allowed = now + backoff_seconds
     try:
-        backoff_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = backoff_file.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({
+        scanner_common.ensure_private_dir(backoff_file.parent)
+        scanner_common.atomic_write_json(
+            backoff_file,
+            {
                 "last_failure": now,
                 "failure_count": count,
                 "backoff_seconds": backoff_seconds,
                 "next_allowed": next_allowed,
-                "last_error": sanitize_plain_text(error_msg, 120)
-            }, f)
-        tmp.replace(backoff_file)
+                "last_error": sanitize_plain_text(error_msg, 120),
+            },
+            mode=0o600,
+            allow_nan=False,
+        )
     except Exception:
         pass
     return backoff_seconds
@@ -919,22 +1131,26 @@ def _slugify(label: str) -> str:
     return slug or "limit"
 
 
-def query_agent_collector_record(collector_bin: str, timeout: float = 15.0) -> dict[str, Any] | None:
-    """Run `omarchy-agent-usage-claude --limits-only` and return its parsed JSON record, or
-    None on failure. `--limits-only` tells the collector it may reuse a recent local transcript
-    scan; only the limits probe against Anthropic's usage endpoint needs to be fresh.
-    """
+def query_agent_collector_record(collector_bin: str, timeout: float = 15.0) -> tuple[dict[str, Any] | None, str]:
+    """Run `omarchy-agent-usage-claude --limits-only` and return (parsed_record, error_detail)."""
     try:
         res = subprocess.run(
             [collector_bin, "--limits-only"],
-            capture_output=True, text=True, timeout=timeout
+            capture_output=True, text=True, timeout=timeout,
         )
         if res.returncode != 0:
-            return None
+            detail = sanitize_plain_text(res.stderr or res.stdout or f"exit code {res.returncode}", 120)
+            return None, detail
         record = json.loads(res.stdout)
-        return record if isinstance(record, dict) else None
-    except Exception:
-        return None
+        if isinstance(record, dict):
+            return record, ""
+        return None, "collector returned non-object JSON"
+    except subprocess.TimeoutExpired:
+        return None, "omarchy-agent-usage-claude timed out"
+    except FileNotFoundError:
+        return None, "omarchy-agent-usage-claude not found"
+    except Exception as e:
+        return None, sanitize_plain_text(str(e), 120)
 
 
 def parse_agent_collector_limits(record: dict[str, Any]) -> dict[str, Any]:
@@ -1017,20 +1233,18 @@ def bg_refresh_quota(base_dir: Path) -> None:
     cache_path = base_dir / "cache" / "claude_usage_quota_cache.json"
     flag_file = base_dir / "cache" / "claude_usage_quota_refresh.flag"
     try:
-        record = query_agent_collector_record(resolve_agent_collector_bin())
+        record, err_detail = query_agent_collector_record(resolve_agent_collector_bin())
         if record is not None:
             parsed = parse_agent_collector_limits(record)
             if parsed.get("groups"):
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_cache = cache_path.with_suffix(".tmp")
-                with open(tmp_cache, "w", encoding="utf-8") as f:
-                    json.dump(parsed, f)
-                tmp_cache.replace(cache_path)
+                scanner_common.ensure_private_dir(cache_path.parent)
+                scanner_common.atomic_write_json(cache_path, parsed, mode=0o600, allow_nan=False)
+                update_quota_snapshots(base_dir, parsed["groups"], record_new=True)
                 record_quota_success(base_dir)
                 return
             record_quota_failure(base_dir, record.get("authHelpText") or "omarchy-agent-usage-claude returned no limits")
             return
-        record_quota_failure(base_dir, "omarchy-agent-usage-claude failed or timed out")
+        record_quota_failure(base_dir, err_detail or "omarchy-agent-usage-claude failed")
     except Exception as e:
         record_quota_failure(base_dir, str(e))
     finally:
@@ -1108,22 +1322,21 @@ def fetch_claude_usage_quota(base_dir: Path, force: bool = False) -> dict[str, A
             return {}
 
     # 3. Synchronous query (first run, forced refresh, or cache missing and not in backoff)
-    record = query_agent_collector_record(resolve_agent_collector_bin())
+    record, err_detail = query_agent_collector_record(resolve_agent_collector_bin())
     if record is not None:
         parsed = parse_agent_collector_limits(record)
         if parsed.get("groups"):
             try:
-                tmp_cache = cache_path.with_suffix(".tmp")
-                with open(tmp_cache, "w", encoding="utf-8") as f:
-                    json.dump(parsed, f)
-                tmp_cache.replace(cache_path)
+                scanner_common.ensure_private_dir(cache_path.parent)
+                scanner_common.atomic_write_json(cache_path, parsed, mode=0o600, allow_nan=False)
+                update_quota_snapshots(base_dir, parsed["groups"], record_new=True)
                 record_quota_success(base_dir)
             except Exception:
                 pass
             return parsed
         record_quota_failure(base_dir, record.get("authHelpText") or "omarchy-agent-usage-claude returned no limits")
     else:
-        record_quota_failure(base_dir, "omarchy-agent-usage-claude failed or timed out")
+        record_quota_failure(base_dir, err_detail or "omarchy-agent-usage-claude failed")
 
     # 4. Fallback to stale cache if present
     if cache_path.exists():
@@ -1161,12 +1374,14 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                 "name": "Claude Usage",
                 "description": "From Omarchy's omarchy-agent-usage-claude collector",
                 "color": "#D97757",
+                "placeholder": True,
                 "buckets": [
                     {
                         "id": "weekly",
                         "name": "Weekly Limit Remaining",
                         "label": "Weekly Limit",
                         "window": "weekly",
+                        "placeholder": True,
                         "remainingFraction": 1.0,
                         "remainingPercent": 100,
                         "usedPercent": 0,
@@ -1183,6 +1398,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "name": "Session Limit Remaining",
                         "label": "Session Limit",
                         "window": "session",
+                        "placeholder": True,
                         "remainingFraction": 1.0,
                         "remainingPercent": 100,
                         "usedPercent": 0,
@@ -1208,7 +1424,9 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
             b_id = sanitize_plain_text(b.get("id", ""), 50)
             b_name = sanitize_plain_text(b.get("name", "Limit"), 100)
             b_win = sanitize_plain_text(b.get("window", ""), 20)
-            rem_frac = float(b.get("remaining_fraction", 1.0))
+            rem_frac = scanner_common.safe_float(b.get("remaining_fraction"), 1.0)
+            if rem_frac is None:
+                rem_frac = 1.0
             rem_frac = min(1.0, max(0.0, rem_frac))
             rem_pct = min(100, max(0, round(rem_frac * 100)))
             used_pct = 100 - rem_pct
@@ -1371,31 +1589,27 @@ def check_and_send_quota_notifications(
                     "--app-name", "claude-usage",
                     "-u", urgency,
                     "-g", "󰚩",
+                    "--",
                     headline,
-                    details
+                    details,
                 ]
 
+                delivered = False
                 try:
-                    subprocess.run(cmd, capture_output=True, timeout=4)
-                    group_state["alert_active"] = True
+                    delivered = subprocess.run(cmd, capture_output=True, timeout=4).returncode == 0
+                except Exception:
+                    delivered = False
+                group_state["alert_active"] = True
+                if delivered:
                     group_state["last_notified_pct"] = min_pct
                     group_state["last_notified_time"] = now
-                    state_data[g_name] = group_state
-                    modified = True
-                except Exception:
-                    pass
-            elif not was_low:
-                # In case notification delivery failed, mark active to avoid tight retry loop
-                group_state["alert_active"] = True
                 state_data[g_name] = group_state
                 modified = True
 
         if modified:
             try:
-                tmp_state = state_path.with_suffix(".tmp")
-                with open(tmp_state, "w", encoding="utf-8") as f:
-                    json.dump(state_data, f, indent=2)
-                tmp_state.replace(state_path)
+                scanner_common.ensure_private_dir(state_path.parent)
+                scanner_common.atomic_write_json(state_path, state_data, mode=0o600, allow_nan=False, indent=2)
             except Exception:
                 pass
     finally:
@@ -1415,28 +1629,12 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
     if not force and scan_cache_path.exists():
         try:
             mtime = scan_cache_path.stat().st_mtime
-            if time.time() - mtime < 1.5:
+            if 0 <= time.time() - mtime < 1.5:
                 with open(scan_cache_path, "r", encoding="utf-8") as f:
                     cached = json.load(f)
                     if isinstance(cached, dict) and cached.get("ready"):
                         if alert_threshold is not None:
-                            check_and_send_quota_notifications(base_dir, cached.get("quotaGroups", []), threshold_pct=alert_threshold)
-                        if "todayTokenCost" not in cached or cached.get("todayTokenCost") is None:
-                            tok = int(cached.get("todayTotalTokens", 0))
-                            c = estimate_claude_token_cost(
-                                cached.get("currentModel", "Claude (Default)"),
-                                int(cached.get("todayInputTokens", 0)),
-                                int(cached.get("todayOutputTokens", 0)),
-                                int(cached.get("todayCacheReadTokens", 0)),
-                                int(cached.get("todayCacheCreationTokens", 0))
-                            )
-                            if tok > 0 and c <= 0.0:
-                                c = estimate_claude_token_cost(
-                                    cached.get("currentModel", "Claude (Default)"),
-                                    int(tok * 0.8),
-                                    int(tok * 0.2)
-                                )
-                            cached["todayTokenCost"] = round(c, 2)
+                            check_and_send_quota_notifications(base_dir, scanner_common.real_quota_groups(cached.get("quotaGroups", [])), threshold_pct=alert_threshold)
                         return cached
         except Exception:
             pass
@@ -1453,15 +1651,36 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
     configured_model = read_configured_model(base_dir)
 
     # 1. Active sessions (also prunes stale session files whose pid has exited)
+    # 1. Read active sessions from ~/.claude/sessions/*.json (+ live headless/SDK Claude procs e.g. T3 Code)
     active_sessions_map = read_active_sessions(sessions_dir)
+    is_default_base = False
+    try:
+        is_default_base = base_dir.resolve() == default_base_dir().resolve()
+    except OSError:
+        is_default_base = False
+    if is_default_base:
+        sdk_active = detect_running_claude_sdk_sessions(projects_dir, active_sessions_map)
+        for sid_k, info in sdk_active.items():
+            active_sessions_map.setdefault(sid_k, info)
 
     # 2. Parse History JSONL
     daily_prompts, total_prompts_hist, recent_prompts, ws_counter = parse_history_file(history_path, recent_dates)
+    history_conv_ids = {p.get("conversationId", "") for p in recent_prompts if p.get("conversationId")}
 
     # 3. Parse Transcripts for Tool Calls, Models & Model List (cached & incremental)
     tool_counter, model_usage_dict, model_list, latest_model, session_step_counts, today_tokens_by_model, extra_stats = parse_transcripts(
         projects_dir, today_str, recent_dates, default_model=configured_model, base_dir=base_dir
     )
+
+    # Merge prompt counts from transcripts that were not recorded in history.jsonl (e.g., T3 Code / SDK)
+    session_prompts_map = extra_stats.get("sessionPrompts") or {}
+    for cid_p, pinfo in session_prompts_map.items():
+        if cid_p in history_conv_ids:
+            continue
+        total_prompts_hist += int(pinfo.get("total", 0))
+        for day_k, cnt in (pinfo.get("byDate") or {}).items():
+            if day_k in daily_prompts:
+                daily_prompts[day_k] += int(cnt)
 
     # 4. Fetch real quota data via omarchy-agent-usage-claude (cached, with background refresh)
     raw_quota = fetch_claude_usage_quota(base_dir, force=force)
@@ -1502,28 +1721,36 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
             if ws:
                 conv_map[cid]["workspace"] = ws
 
-    # (b) Merge in step counts and file modification time from parsed transcripts
+    # (b) Merge in step counts, real cwd, and file modification time from parsed transcripts
+    session_cwds = extra_stats.get("sessionCwds") or {}
     if projects_dir.exists():
         try:
             for tfile in projects_dir.glob("*/*.jsonl"):
                 cid = sanitize_plain_text(tfile.stem, 100)
                 if not cid:
                     continue
-                mtime = tfile.stat().st_mtime
+                try:
+                    mtime = tfile.stat().st_mtime
+                except OSError:
+                    continue
                 step_count = session_step_counts.get(cid, 0)
+                real_cwd = session_cwds.get(cid) or sanitize_plain_text(str(tfile.parent.name).lstrip("-").replace("-", "/"), 300)
 
                 if cid not in conv_map:
+                    sp = session_prompts_map.get(cid) or {}
                     conv_map[cid] = {
                         "conversationId": cid,
-                        "firstPrompt": f"Session {cid[:8]}",
-                        "lastPrompt": "Session",
-                        "workspace": sanitize_plain_text(str(tfile.parent.name).lstrip("-").replace("-", "/"), 300),
+                        "firstPrompt": sp.get("first") or f"Session {cid[:8]}",
+                        "lastPrompt": sp.get("last") or sp.get("first") or "Session",
+                        "workspace": real_cwd,
                         "timestamp": mtime,
                         "stepCount": step_count,
                         "agentName": "Claude Code"
                     }
                 else:
                     conv_map[cid]["stepCount"] = max(conv_map[cid].get("stepCount", 0), step_count)
+                    if session_cwds.get(cid) and not conv_map[cid].get("workspace"):
+                        conv_map[cid]["workspace"] = session_cwds[cid]
                 conv_map[cid]["mtime"] = max(conv_map[cid].get("timestamp", 0), mtime)
         except Exception:
             pass
@@ -1636,15 +1863,10 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
     today_db_sessions = len(set(s["conversationId"] for s in all_sessions if s["date"] == today_str)) or (1 if has_active_session else 0)
     total_db_sessions = len(all_sessions)
 
-    # 6. Build recent days breakdown
+    # 6. Build recent days breakdown using real per-day transcript step counts
     recent_days_data = []
     weekly_prompts = 0
-    # Pre-compute per-day step counts from session data
-    daily_steps: dict[str, int] = {}
-    for s in all_sessions:
-        d = s.get("date", "")
-        if d in recent_dates:
-            daily_steps[d] = daily_steps.get(d, 0) + s.get("stepCount", 0)
+    daily_steps = extra_stats.get("dailySteps") or {}
     for day in recent_dates:
         p_count = daily_prompts.get(day, 0)
         weekly_prompts += p_count
@@ -1652,7 +1874,7 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
             "date": day,
             "messageCount": p_count,
             "prompts": p_count,
-            "steps": daily_steps.get(day, 0)
+            "steps": int(daily_steps.get(day, 0))
         })
 
     # 7. Convert quota groups into legacy limits array for backward compatibility
@@ -1714,7 +1936,7 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
         "todaySessions": today_db_sessions or (1 if has_active_session else 0),
         "todaySteps": today_db_steps,
         "todayTotalTokens": today_total_tokens,
-        "todayTokenCost": round(extra_stats.get("todayTokenCost", 0.0), 2) or (round(estimate_claude_token_cost(clean_latest_model, int(today_total_tokens * 0.8), int(today_total_tokens * 0.2)), 2) if today_total_tokens > 0 else 0.0),
+        "todayTokenCost": round(float(extra_stats.get("todayTokenCost", 0.0)), 2),
         "todayTokensByModel": today_tokens_by_model_clean,
         "todayCacheReadTokens": extra_stats.get("todayCacheReadTokens", 0),
         "todayCacheCreationTokens": extra_stats.get("todayCacheCreationTokens", 0),
@@ -1743,11 +1965,8 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
 
     # Save to short-lived cache for concurrent monitor deduplication
     try:
-        scan_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_cache = scan_cache_path.with_suffix(".tmp")
-        with open(tmp_cache, "w", encoding="utf-8") as f:
-            json.dump(result, f)
-        tmp_cache.replace(scan_cache_path)
+        scanner_common.ensure_private_dir(scan_cache_path.parent)
+        scanner_common.atomic_write_json(scan_cache_path, result, mode=0o600, allow_nan=False)
     except Exception:
         pass
 

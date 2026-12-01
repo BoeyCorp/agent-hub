@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -27,18 +28,22 @@ SIGN_IN_COMMANDS = {
 BACKOFF_FILES = {
     "claude": "claude_usage_quota_backoff.json",
     "antigravity": "quota_backoff.json",
+    "codex": "codex_quota_backoff.json",
 }
 FAILURE_WINDOW_S = 30 * 60
 
+_TLS_OFFLINE = re.compile(r"(ssl|tls|certificate).*(expired|verify|handshake|error)", re.I)
 _EXPIRED = re.compile(r"expired|re-?authenticate|refresh token", re.I)
-_RATE = re.compile(r"\b429\b|rate.?limit|too many requests|throttl", re.I)
-_OFFLINE = re.compile(r"network|connection|resolve|timed out|timeout|unreachable|offline|ssl|dns|temporary failure", re.I)
-_SIGNIN = re.compile(r"not (logged|signed)|log ?in|sign ?in|credential|unauthori[sz]ed|\b40[13]\b|invalid.*token|authenticat|no .*token|auth", re.I)
+_RATE = re.compile(r"\b429\b|\brate[\s_-]+limit|too many requests|throttl", re.I)
+_OFFLINE = re.compile(r"network|connection|resolve|timed out|timeout|unreachable|offline|\bssl\b|\bdns\b|temporary failure", re.I)
+_SIGNIN = re.compile(r"not (logged|signed)|log ?in|sign ?in|credential|unauthori[sz]ed|\b40[13]\b|invalid.*token|authenticat|no .*token|\bauth\b", re.I)
 
 
 def classify_error(text: str) -> str:
     """Map a collector error string to a status state."""
     text = text or ""
+    if _TLS_OFFLINE.search(text):
+        return "offline"
     if _EXPIRED.search(text):
         return "expired"
     if _RATE.search(text):
@@ -58,20 +63,37 @@ def read_failure(agent_id: str, base_dir: Path | None, now: float) -> dict[str, 
     try:
         with open(Path(base_dir) / "cache" / name, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if now - float(data.get("last_failure", 0)) <= FAILURE_WINDOW_S:
+        if not isinstance(data, dict):
+            return None
+        last_fail = float(data.get("last_failure") or 0)
+        age = now - last_fail
+        if 0 <= age <= FAILURE_WINDOW_S:
             return data
     except Exception:
         pass
     return None
 
 
-def credentials_missing(agent_id: str, home: Path) -> bool:
-    paths = {
-        "claude": home / ".claude" / ".credentials.json",
-        "codex": home / ".codex" / "auth.json",
-    }
-    path = paths.get(agent_id)
-    return bool(path) and not path.exists()
+def credentials_missing(agent_id: str, home: Path, base_dir: Path | None = None) -> bool:
+    if agent_id == "claude":
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            return False
+        root = base_dir if base_dir is not None else (
+            Path(os.environ["CLAUDE_USAGE_DATA_DIR"]).expanduser()
+            if os.environ.get("CLAUDE_USAGE_DATA_DIR")
+            else home / ".claude"
+        )
+        return not (root / ".credentials.json").exists()
+    if agent_id == "codex":
+        if os.environ.get("OPENAI_API_KEY"):
+            return False
+        root = base_dir if base_dir is not None else (
+            Path(os.environ["CODEX_HOME"]).expanduser()
+            if os.environ.get("CODEX_HOME")
+            else home / ".codex"
+        )
+        return not (root / "auth.json").exists()
+    return False
 
 
 def _ok() -> dict[str, Any]:
@@ -99,8 +121,12 @@ def derive_status(
     if failure:
         error_text = str(failure.get("last_error") or "")
         state = classify_error(error_text)
-        retry_in = max(0.0, float(failure.get("next_allowed", 0)) - now)
-    elif not has_groups and credentials_missing(agent_id, home):
+        try:
+            next_allowed = float(failure.get("next_allowed") or 0)
+        except (TypeError, ValueError):
+            next_allowed = 0.0
+        retry_in = max(0.0, next_allowed - now)
+    elif not has_groups and credentials_missing(agent_id, home, base_dir=base_dir):
         state = "signin"
 
     if state == "ok":

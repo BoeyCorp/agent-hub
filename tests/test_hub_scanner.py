@@ -52,7 +52,42 @@ class TestHubScanner(unittest.TestCase):
         self.assertEqual(grouped[3]["conversationId"], "parent-2")
 
     def test_scan_hub_schema_contract(self):
-        res = scan_hub(enable_claude=True, enable_antigravity=True, force=True)
+        import os
+        from unittest.mock import patch
+        from scripts import hub_scanner
+
+        def _empty_provider(pid, name):
+            return {
+                "id": pid,
+                "name": name,
+                "ready": True,
+                "hasActiveSession": False,
+                "activeStatus": "Idle",
+                "activeSessions": [],
+                "recentSessions": [],
+                "quotaGroups": [],
+                "todayPrompts": 1,
+                "todaySteps": 2,
+                "todayTotalTokens": 1000,
+                "todayTokenCost": 0.01,
+                "todayCacheReadTokens": 200,
+                "todayCacheCreationTokens": 50,
+                "todayInputTokens": 600,
+                "todayOutputTokens": 150,
+                "todayCacheHitRate": 25.0,
+                "recentDays": [],
+                "toolUsage": {},
+                "models": [],
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir, "AGENT_HUB_OFFLINE": "1"}), \
+                 patch.object(hub_scanner.claude_scanner, "scan", return_value=_empty_provider("claude", "Claude Code")), \
+                 patch.object(hub_scanner.antigravity_scanner, "scan", return_value=_empty_provider("antigravity", "Antigravity")), \
+                 patch.object(hub_scanner.codex_scanner, "scan", return_value=_empty_provider("codex", "Codex")), \
+                 patch.object(hub_scanner.spend_summary, "get_spend", return_value={"todayCost": 0.03, "weekCost": 0.03, "monthCost": 0.03}):
+                res = scan_hub(enable_claude=True, enable_antigravity=True, force=True, enable_live_pricing=False)
+
         self.assertEqual(res.get("schemaVersion"), 1)
         self.assertEqual(res.get("id"), "agent-hub")
         self.assertIn("todayPrompts", res)
@@ -92,6 +127,7 @@ class TestHubScanner(unittest.TestCase):
                 self.assertEqual(st["status"], "Idle")
 
     def test_agent_activity_states_invariants(self):
+        import os
         from unittest.mock import patch
 
         cases = [
@@ -104,24 +140,27 @@ class TestHubScanner(unittest.TestCase):
 
         from scripts import hub_scanner
 
-        for c_act, c_stat, a_act, a_stat, x_act, x_stat, exp_overall in cases:
-            c_mock = {"hasActiveSession": c_act, "activeStatus": c_stat, "activeSessions": [], "recentSessions": [], "quotaGroups": [], "todayPrompts": 0, "todaySteps": 0, "todayTotalTokens": 0, "todayTokenCost": 0.0, "todayCacheReadTokens": 0, "todayCacheCreationTokens": 0, "todayInputTokens": 0, "todayOutputTokens": 0, "todayCacheHitRate": 0.0, "recentDays": [], "toolUsage": {}, "models": []}
-            a_mock = {"hasActiveSession": a_act, "activeStatus": a_stat, "activeSessions": [], "recentSessions": [], "quotaGroups": [], "todayPrompts": 0, "todaySteps": 0, "todayTotalTokens": 0, "todayTokenCost": 0.0, "todayCacheReadTokens": 0, "todayCacheCreationTokens": 0, "todayInputTokens": 0, "todayOutputTokens": 0, "todayCacheHitRate": 0.0, "recentDays": [], "toolUsage": {}, "models": []}
-            x_mock = {"hasActiveSession": x_act, "activeStatus": x_stat, "activeSessions": [], "recentSessions": [], "quotaGroups": [], "todayPrompts": 0, "todaySteps": 0, "todayTotalTokens": 0, "todayTokenCost": 0.0, "todayCacheReadTokens": 0, "todayCacheCreationTokens": 0, "todayInputTokens": 0, "todayOutputTokens": 0, "todayCacheHitRate": 0.0, "recentDays": [], "toolUsage": {}, "models": []}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for c_act, c_stat, a_act, a_stat, x_act, x_stat, exp_overall in cases:
+                c_mock = {"hasActiveSession": c_act, "activeStatus": c_stat, "activeSessions": [], "recentSessions": [], "quotaGroups": [], "todayPrompts": 0, "todaySteps": 0, "todayTotalTokens": 0, "todayTokenCost": 0.0, "todayCacheReadTokens": 0, "todayCacheCreationTokens": 0, "todayInputTokens": 0, "todayOutputTokens": 0, "todayCacheHitRate": 0.0, "recentDays": [], "toolUsage": {}, "models": []}
+                a_mock = {"hasActiveSession": a_act, "activeStatus": a_stat, "activeSessions": [], "recentSessions": [], "quotaGroups": [], "todayPrompts": 0, "todaySteps": 0, "todayTotalTokens": 0, "todayTokenCost": 0.0, "todayCacheReadTokens": 0, "todayCacheCreationTokens": 0, "todayInputTokens": 0, "todayOutputTokens": 0, "todayCacheHitRate": 0.0, "recentDays": [], "toolUsage": {}, "models": []}
+                x_mock = {"hasActiveSession": x_act, "activeStatus": x_stat, "activeSessions": [], "recentSessions": [], "quotaGroups": [], "todayPrompts": 0, "todaySteps": 0, "todayTotalTokens": 0, "todayTokenCost": 0.0, "todayCacheReadTokens": 0, "todayCacheCreationTokens": 0, "todayInputTokens": 0, "todayOutputTokens": 0, "todayCacheHitRate": 0.0, "recentDays": [], "toolUsage": {}, "models": []}
 
-            with patch.object(hub_scanner.claude_scanner, "scan", return_value=c_mock), \
-                 patch.object(hub_scanner.antigravity_scanner, "scan", return_value=a_mock), \
-                 patch.object(hub_scanner.codex_scanner, "scan", return_value=x_mock):
-                res = scan_hub(enable_claude=True, enable_antigravity=True, enable_codex=True, force=True)
+                with patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir, "AGENT_HUB_OFFLINE": "1"}), \
+                     patch.object(hub_scanner.claude_scanner, "scan", return_value=c_mock), \
+                     patch.object(hub_scanner.antigravity_scanner, "scan", return_value=a_mock), \
+                     patch.object(hub_scanner.codex_scanner, "scan", return_value=x_mock), \
+                     patch.object(hub_scanner.spend_summary, "get_spend", return_value={}):
+                    res = scan_hub(enable_claude=True, enable_antigravity=True, enable_codex=True, force=True, enable_live_pricing=False)
 
-            self.assertEqual(res["activeStatus"], exp_overall)
+                self.assertEqual(res["activeStatus"], exp_overall)
 
-            # Test Codex states specifically
-            codex_st = res["agentStates"]["codex"]
-            self.assertEqual(codex_st["active"], x_act)
-            self.assertEqual(codex_st["working"], x_act and x_stat == "Working")
-            self.assertEqual(codex_st["waiting"], x_act and x_stat != "Working")
-            self.assertEqual(codex_st["status"], x_stat if x_act else "Idle")
+                # Test Codex states specifically
+                codex_st = res["agentStates"]["codex"]
+                self.assertEqual(codex_st["active"], x_act)
+                self.assertEqual(codex_st["working"], x_act and x_stat == "Working")
+                self.assertEqual(codex_st["waiting"], x_act and x_stat != "Working")
+                self.assertEqual(codex_st["status"], x_stat if x_act else "Idle")
 
     def test_focus_script_help(self):
         import subprocess

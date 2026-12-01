@@ -1,0 +1,18 @@
+{
+  "app.name": "Agent Hub",
+  "status.idle": "Idle",
+  "status.working": "Working",
+  "status.waiting": "Waiting",
+  "tab.overview": "Overview",
+  "tab.claude": "Claude",
+  "tab.antigravity": "AGY",
+  "tab.codex": "Codex",
+  "tab.spend": "Spend",
+  "settings.applied": "Applied",
+  "settings.livePricing.title": "Fetch daily model prices",
+  "settings.livePricing.subtitle": "Download API rates once a day from OpenRouter & LiteLLM (offline uses bundled prices)",
+  "action.signIn": "Sign in",
+  "action.refresh": "Refresh",
+  "action.settings": "Settings",
+  "action.analytics": "Analytics"
+}

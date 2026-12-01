@@ -14,9 +14,11 @@ Rectangle {
   property color dimColor: "#6B6B6B"
   property color cardColor: Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.05)
   property bool isLightTheme: false
-  property string fontFamily: "JetBrainsMono Nerd Font"
+  property string fontFamily: Style.font.family
 
   Layout.fillWidth: true
+  Layout.preferredWidth: 1
+  Layout.minimumWidth: 0
   Layout.preferredHeight: 76
   implicitHeight: 76
   radius: Style.cornerRadius
@@ -42,7 +44,9 @@ Rectangle {
         font.pixelSize: 9
         font.bold: true
         font.letterSpacing: 0.5
+        elide: Text.ElideRight
         Layout.fillWidth: true
+        Layout.minimumWidth: 0
       }
 
       Text {
@@ -64,6 +68,7 @@ Rectangle {
       font.bold: true
       elide: Text.ElideRight
       Layout.fillWidth: true
+      Layout.minimumWidth: 0
     }
 
     Text {
@@ -75,6 +80,7 @@ Rectangle {
       font.pixelSize: 9
       elide: Text.ElideRight
       Layout.fillWidth: true
+      Layout.minimumWidth: 0
     }
   }
 }

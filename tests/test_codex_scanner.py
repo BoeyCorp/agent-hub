@@ -25,11 +25,16 @@ class TestCodexScanner(unittest.TestCase):
         self.assertEqual(codex_scanner.clean_model_display_name("o3-mini"), "OpenAI o3-mini")
 
     def test_scan_codex_with_temp_dir(self):
+        import os
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
             sessions_dir = base / "sessions" / "2026" / "10" / "06"
             sessions_dir.mkdir(parents=True, exist_ok=True)
-            res = codex_scanner.scan(base, force=True)
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir, "AGENT_HUB_OFFLINE": "1"}), \
+                 patch("scripts.codex_scanner.check_active_lock_threads", return_value={}), \
+                 patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
+                res = codex_scanner.scan(base, force=True)
             self.assertEqual(res["id"], "codex")
             self.assertIn("todayPrompts", res)
             self.assertIn("quotaGroups", res)
@@ -60,9 +65,10 @@ class TestCodexScanner(unittest.TestCase):
 
             # Simulate held lock
             from unittest.mock import patch
-            with patch("scripts.codex_scanner.check_active_lock_threads", return_value={cid: 99999}):
-                with patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
-                    res = codex_scanner.scan(base, force=True)
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir, "AGENT_HUB_OFFLINE": "1"}), \
+                 patch("scripts.codex_scanner.check_active_lock_threads", return_value={cid: 99999}), \
+                 patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
+                res = codex_scanner.scan(base, force=True)
 
             self.assertTrue(res["hasActiveSession"])
             self.assertEqual(res["activeStatus"], "Waiting")
@@ -91,10 +97,12 @@ class TestCodexScanner(unittest.TestCase):
                 for line in lines:
                     f.write(json.dumps(line) + "\n")
 
+            import os
             from unittest.mock import patch
-            with patch("scripts.codex_scanner.check_active_lock_threads", return_value={cid: 99999}):
-                with patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
-                    res = codex_scanner.scan(base, force=True)
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir, "AGENT_HUB_OFFLINE": "1"}), \
+                 patch("scripts.codex_scanner.check_active_lock_threads", return_value={cid: 99999}), \
+                 patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
+                res = codex_scanner.scan(base, force=True)
 
             self.assertTrue(res["hasActiveSession"])
             self.assertEqual(res["activeStatus"], "Working")
@@ -120,10 +128,12 @@ class TestCodexScanner(unittest.TestCase):
                 for line in lines:
                     f.write(json.dumps(line) + "\n")
 
+            import os
             from unittest.mock import patch
-            with patch("scripts.codex_scanner.check_active_lock_threads", return_value={}):
-                with patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
-                    res = codex_scanner.scan(base, force=True)
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir, "AGENT_HUB_OFFLINE": "1"}), \
+                 patch("scripts.codex_scanner.check_active_lock_threads", return_value={}), \
+                 patch("scripts.codex_scanner.fetch_codex_rpc_cached", return_value={}):
+                res = codex_scanner.scan(base, force=True)
 
             self.assertFalse(res["hasActiveSession"])
             self.assertEqual(res["activeStatus"], "Idle")

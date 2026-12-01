@@ -6,24 +6,33 @@ import qs.Ui
 Rectangle {
   id: heatRoot
   property var heatmapData: []
+  property string selectedDate: ""
   property color accentColor: "#89B4FA"
   property color foregroundColor: "#D8DEE9"
   property color dimColor: "#6B6B6B"
   property color trackColor: Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.12)
   property color cardColor: Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.05)
   property bool isLightTheme: false
-  property string fontFamily: "JetBrainsMono Nerd Font"
+  property string fontFamily: Style.font.family
 
   signal dayClicked(string dateStr)
 
   Layout.fillWidth: true
-  Layout.preferredHeight: 160
-  implicitHeight: 160
+  Layout.fillHeight: true
+  Layout.minimumHeight: 132
+  Layout.preferredHeight: 156
+  implicitHeight: 156
   radius: Style.cornerRadius
   color: cardColor
   border.color: isLightTheme ? Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.12)
                              : Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.05)
   border.width: 1
+  clip: true
+
+  readonly property color accentTextColor: {
+    var lum = accentColor.r * 0.299 + accentColor.g * 0.587 + accentColor.b * 0.114
+    return lum > 0.55 ? "#0F141C" : "#FFFFFF"
+  }
 
   function getTileColor(intensity) {
     if (intensity === 0) return heatRoot.trackColor
@@ -49,10 +58,10 @@ Rectangle {
         font.family: heatRoot.fontFamily
         font.pixelSize: 11
         font.bold: true
+        elide: Text.ElideRight
         Layout.fillWidth: true
       }
 
-      // Intensity Legend
       RowLayout {
         spacing: 3
         Text { textFormat: Text.PlainText; text: "Less"; color: heatRoot.dimColor; font.family: heatRoot.fontFamily; font.pixelSize: 8 }
@@ -65,44 +74,54 @@ Rectangle {
       }
     }
 
-    // Grid of Days
-    Flow {
+    // Scrollable, clipped grid so 90–365 day custom ranges never overflow into sibling cards
+    Flickable {
       Layout.fillWidth: true
       Layout.fillHeight: true
-      spacing: (heatRoot.heatmapData && heatRoot.heatmapData.length > 60) ? 3 : 4
+      contentWidth: width
+      contentHeight: heatFlow.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
 
-      Repeater {
-        model: heatRoot.heatmapData || []
+      Flow {
+        id: heatFlow
+        width: parent.width
+        spacing: (heatRoot.heatmapData && heatRoot.heatmapData.length > 60) ? 3 : 4
 
-        delegate: Rectangle {
-          required property var modelData
-          required property int index
-          readonly property bool isCompact: heatRoot.heatmapData && heatRoot.heatmapData.length > 60
-          width: isCompact ? 15 : 18
-          height: isCompact ? 15 : 18
-          radius: 3
-          color: heatRoot.getTileColor(modelData ? modelData.intensity : 0)
-          border.width: hMouse.containsMouse ? 1 : 0
-          border.color: heatRoot.foregroundColor
+        Repeater {
+          model: heatRoot.heatmapData || []
 
-          Text {
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: modelData ? String(modelData.dayOfMonth || "") : ""
-            color: (modelData && modelData.intensity >= 3) ? (heatRoot.isLightTheme ? "#FFFFFF" : "#000000") : heatRoot.dimColor
-            font.family: heatRoot.fontFamily
-            font.pixelSize: isCompact ? 7 : 8
-            font.bold: modelData && modelData.intensity > 0
-          }
+          delegate: Rectangle {
+            required property var modelData
+            required property int index
+            readonly property bool isCompact: heatRoot.heatmapData && heatRoot.heatmapData.length > 60
+            readonly property bool isSelected: Boolean(modelData && modelData.date && modelData.date === heatRoot.selectedDate)
+            width: isCompact ? 15 : 18
+            height: isCompact ? 15 : 18
+            radius: 3
+            color: heatRoot.getTileColor(modelData ? modelData.intensity : 0)
+            border.width: isSelected ? 1.5 : (hMouse.containsMouse ? 1 : 0)
+            border.color: heatRoot.foregroundColor
 
-          MouseArea {
-            id: hMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              if (modelData && modelData.date) {
-                heatRoot.dayClicked(modelData.date)
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: modelData ? String(modelData.dayOfMonth || "") : ""
+              color: (modelData && modelData.intensity >= 3) ? heatRoot.accentTextColor : heatRoot.dimColor
+              font.family: heatRoot.fontFamily
+              font.pixelSize: isCompact ? 7 : 8
+              font.bold: modelData && modelData.intensity > 0
+            }
+
+            MouseArea {
+              id: hMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (modelData && modelData.date) {
+                  heatRoot.dayClicked(modelData.date)
+                }
               }
             }
           }

@@ -10,27 +10,30 @@ FloatingWindow {
   id: root
   title: "Agent Hub — Monthly Usage & Analytics"
   color: root.background
-  minimumSize: Qt.size(860, 580)
+  minimumSize: Qt.size(860, 620)
   implicitWidth: 1080
   implicitHeight: 740
 
-  // FloatingWindow already provides closed() signal
-  onClosed: {
-    // Notify host if needed
-  }
+  signal closeRequested()
 
   property alias provider: provider
 
-  // Theme bindings matching Widget.qml
-  property color foreground: (Color.popups && Color.popups.foreground) ? Color.popups.foreground : (Color.foreground || "#D8DEE9")
+  // Theme bindings matching Omarchy Color.popups tokens
+  property color foreground: (Color.popups && Color.popups.text) ? Color.popups.text : (Color.foreground || "#D8DEE9")
   property color background: (Color.popups && Color.popups.background) ? Color.popups.background : (Color.background || "#1E1E2E")
   property color accent: Color.accent || "#89B4FA"
-  property string fontFamily: "JetBrainsMono Nerd Font"
+  property color urgent: Color.urgent || "#F38BA8"
+  property string fontFamily: Style.font.family
 
   readonly property bool isLightTheme: {
     var bgLum = (background.r * 0.299 + background.g * 0.587 + background.b * 0.114)
     var fgLum = (foreground.r * 0.299 + foreground.g * 0.587 + foreground.b * 0.114)
     return bgLum > 0.5 || fgLum < 0.5
+  }
+
+  readonly property color accentForeground: {
+    var lum = (accent.r * 0.299 + accent.g * 0.587 + accent.b * 0.114)
+    return lum > 0.55 ? "#0F141C" : "#FFFFFF"
   }
 
   readonly property color dim: isLightTheme
@@ -42,7 +45,6 @@ FloatingWindow {
   readonly property color cardHover: Qt.rgba(foreground.r, foreground.g, foreground.b, isLightTheme ? 0.08 : 0.085)
   readonly property color track: Qt.rgba(foreground.r, foreground.g, foreground.b, isLightTheme ? 0.12 : 0.24)
 
-  // Contrast-aware agent brand hues
   readonly property color claudeColor: isLightTheme ? "#C2410C" : "#D97757"
   readonly property color antigravityColor: isLightTheme ? "#0284C7" : "#38BDF8"
   readonly property color codexColor: isLightTheme ? "#059669" : "#10A37F"
@@ -50,6 +52,23 @@ FloatingWindow {
   property bool showDateRangePicker: false
   property string inputStartDate: ""
   property string inputEndDate: ""
+
+  function fmtDate(dtObj) {
+    var yr = dtObj.getFullYear()
+    var mo = (dtObj.getMonth() + 1 < 10 ? "0" : "") + (dtObj.getMonth() + 1)
+    var dy = (dtObj.getDate() < 10 ? "0" : "") + dtObj.getDate()
+    return yr + "-" + mo + "-" + dy
+  }
+
+  function applyCustomDates() {
+    if (root.inputStartDate && root.inputEndDate) {
+      provider.setCustomRange(root.inputStartDate, root.inputEndDate)
+    }
+  }
+
+  function requestClose() {
+    root.closeRequested()
+  }
 
   AnalyticsProvider {
     id: provider
@@ -59,8 +78,8 @@ FloatingWindow {
     target: provider
     function onPayloadChanged() {
       if (provider.period) {
-        root.inputStartDate = provider.period.start
-        root.inputEndDate = provider.period.end
+        root.inputStartDate = provider.period.start || ""
+        root.inputEndDate = provider.period.end || ""
       }
     }
   }
@@ -74,12 +93,14 @@ FloatingWindow {
       if (event.key === Qt.Key_Escape) {
         if (root.showDateRangePicker) {
           root.showDateRangePicker = false
+          windowFocusScope.forceActiveFocus()
           event.accepted = true
           return
         }
-        root.visible = false
-        root.closed()
+        root.requestClose()
         event.accepted = true
+      } else if (startInput.activeFocus || endInput.activeFocus) {
+        return
       } else if (event.key === Qt.Key_R || event.key === Qt.Key_F5) {
         provider.refresh(true)
         event.accepted = true
@@ -100,16 +121,20 @@ FloatingWindow {
         if (root.showDateRangePicker && provider.period) {
           if (!root.inputStartDate || provider.viewMode !== "custom") root.inputStartDate = provider.period.start
           if (!root.inputEndDate || provider.viewMode !== "custom") root.inputEndDate = provider.period.end
+        } else if (!root.showDateRangePicker) {
+          windowFocusScope.forceActiveFocus()
         }
         event.accepted = true
       } else if (event.key === Qt.Key_Left) {
         if (provider.daily && provider.daily.length > 0) {
-          provider.selectedDayIndex = Math.max(0, provider.selectedDayIndex - 1)
+          var curL = provider.selectedDayIndex >= 0 ? provider.selectedDayIndex : (provider.daily.length - 1)
+          provider.selectedDayIndex = Math.max(0, curL - 1)
         }
         event.accepted = true
       } else if (event.key === Qt.Key_Right) {
         if (provider.daily && provider.daily.length > 0) {
-          provider.selectedDayIndex = Math.min(provider.daily.length - 1, provider.selectedDayIndex + 1)
+          var curR = provider.selectedDayIndex >= 0 ? provider.selectedDayIndex : (provider.daily.length - 1)
+          provider.selectedDayIndex = Math.min(provider.daily.length - 1, curR + 1)
         }
         event.accepted = true
       }
@@ -118,14 +143,13 @@ FloatingWindow {
     ColumnLayout {
       anchors.fill: parent
       anchors.margins: 16
-      spacing: 12
+      spacing: 10
 
       // Top Header Toolbar
       RowLayout {
         Layout.fillWidth: true
         spacing: 10
 
-        // App Icon
         Image {
           source: Qt.resolvedUrl("../assets/agent-hub.svg")
           sourceSize.width: 22
@@ -138,6 +162,7 @@ FloatingWindow {
         ColumnLayout {
           spacing: 1
           Layout.fillWidth: true
+          Layout.minimumWidth: 0
 
           RowLayout {
             spacing: 6
@@ -161,19 +186,31 @@ FloatingWindow {
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: 12
+              elide: Text.ElideRight
+              Layout.fillWidth: true
             }
           }
 
-            Text {
+          Text {
             textFormat: Text.PlainText
-            text: provider.period ? (provider.period.label + " (" + provider.period.start + " to " + provider.period.end + ") · " + provider.period.daysCount + " days") : "Last 30 Days"
+            text: {
+              var base = provider.period
+                ? (provider.period.label + " (" + provider.period.start + " to " + provider.period.end + ") · " + provider.period.daysCount + " days")
+                : "Last 30 Days"
+              if (provider.pricing && provider.pricing.source) {
+                base += " · API-equivalent (" + provider.pricing.source + ")"
+              }
+              return base
+            }
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: 9
+            elide: Text.ElideRight
+            Layout.fillWidth: true
           }
         }
 
-        // Period Views: 30D | 60D | 90D |  Custom
+        // Period Views: 30D | 60D | 90D | Custom
         RowLayout {
           spacing: 4
           Layout.alignment: Qt.AlignVCenter
@@ -197,7 +234,7 @@ FloatingWindow {
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
                 text: modelData.label
-                color: isActive ? (root.isLightTheme ? "#FFFFFF" : "#0F141C") : root.foreground
+                color: isActive ? root.accentForeground : root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: 10
                 font.bold: isActive
@@ -210,13 +247,13 @@ FloatingWindow {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
                   root.showDateRangePicker = false
+                  windowFocusScope.forceActiveFocus()
                   provider.setDays(modelData.days)
                 }
               }
             }
           }
 
-          // Custom Date Range Toggle Button
           Rectangle {
             id: customBtnRec
             readonly property bool isActive: provider.viewMode === "custom" || root.showDateRangePicker
@@ -232,7 +269,7 @@ FloatingWindow {
               Text {
                 textFormat: Text.PlainText
                 text: ""
-                color: customBtnRec.isActive ? (root.isLightTheme ? "#FFFFFF" : "#0F141C") : root.foreground
+                color: customBtnRec.isActive ? root.accentForeground : root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: 10
               }
@@ -240,7 +277,7 @@ FloatingWindow {
               Text {
                 textFormat: Text.PlainText
                 text: "Custom"
-                color: customBtnRec.isActive ? (root.isLightTheme ? "#FFFFFF" : "#0F141C") : root.foreground
+                color: customBtnRec.isActive ? root.accentForeground : root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: 10
                 font.bold: customBtnRec.isActive
@@ -257,17 +294,17 @@ FloatingWindow {
                 if (root.showDateRangePicker && provider.period) {
                   if (!root.inputStartDate || provider.viewMode !== "custom") root.inputStartDate = provider.period.start
                   if (!root.inputEndDate || provider.viewMode !== "custom") root.inputEndDate = provider.period.end
+                } else if (!root.showDateRangePicker) {
+                  windowFocusScope.forceActiveFocus()
                 }
               }
             }
           }
         }
 
-        // Action Buttons
         RowLayout {
           spacing: 6
 
-          // Refresh Button
           Rectangle {
             radius: 4
             color: refMouse.containsMouse ? root.cardHover : root.track
@@ -275,6 +312,7 @@ FloatingWindow {
             Layout.preferredWidth: 26
 
             Text {
+              id: refreshSpinner
               anchors.centerIn: parent
               textFormat: Text.PlainText
               text: ""
@@ -284,11 +322,12 @@ FloatingWindow {
               transformOrigin: Item.Center
 
               RotationAnimation on rotation {
-                running: provider.loading
+                running: root.visible && provider.loading && !Style.reduceMotion
                 loops: Animation.Infinite
                 from: 0
                 to: 360
-                duration: 800
+                duration: Style.duration(800)
+                onRunningChanged: if (!running) refreshSpinner.rotation = 0
               }
             }
 
@@ -301,7 +340,6 @@ FloatingWindow {
             }
           }
 
-          // Close Button
           Rectangle {
             radius: 4
             color: closeMouse.containsMouse ? root.cardHover : root.track
@@ -322,11 +360,35 @@ FloatingWindow {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                root.visible = false
-                root.closed()
-              }
+              onClicked: root.requestClose()
             }
+          }
+        }
+      }
+
+      // Error / Unknown-Model Banner
+      Rectangle {
+        visible: provider.errorMessage !== "" || Boolean(provider.pricing && provider.pricing.unknownModels && provider.pricing.unknownModels.length > 0)
+        Layout.fillWidth: true
+        Layout.preferredHeight: bannerText.implicitHeight + 10
+        radius: 5
+        color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.14)
+        border.color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.4)
+        border.width: 1
+
+        Text {
+          id: bannerText
+          anchors.fill: parent
+          anchors.margins: 5
+          textFormat: Text.PlainText
+          wrapMode: Text.WordWrap
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: 9
+          text: {
+            if (provider.errorMessage !== "") return provider.errorMessage
+            var unk = (provider.pricing && provider.pricing.unknownModels) ? provider.pricing.unknownModels : []
+            return unk.length > 0 ? ("Unpriced models counted as $0: " + unk.join(", ")) : ""
           }
         }
       }
@@ -356,7 +418,6 @@ FloatingWindow {
             font.bold: true
           }
 
-          // From Date Box
           RowLayout {
             spacing: 4
             Text {
@@ -380,17 +441,27 @@ FloatingWindow {
                 anchors.leftMargin: 6
                 anchors.rightMargin: 6
                 verticalAlignment: TextInput.AlignVCenter
-                text: root.inputStartDate
+                clip: true
+                maximumLength: 10
+                validator: RegularExpressionValidator { regularExpression: /^\d{0,4}-?\d{0,2}-?\d{0,2}$/ }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: 10
                 selectByMouse: true
-                onTextChanged: root.inputStartDate = text
+                Component.onCompleted: text = root.inputStartDate
+                onTextEdited: root.inputStartDate = text
+                onAccepted: root.applyCustomDates()
+              }
+
+              Connections {
+                target: root
+                function onInputStartDateChanged() {
+                  if (startInput.text !== root.inputStartDate) startInput.text = root.inputStartDate
+                }
               }
             }
           }
 
-          // To Date Box
           RowLayout {
             spacing: 4
             Text {
@@ -414,21 +485,31 @@ FloatingWindow {
                 anchors.leftMargin: 6
                 anchors.rightMargin: 6
                 verticalAlignment: TextInput.AlignVCenter
-                text: root.inputEndDate
+                clip: true
+                maximumLength: 10
+                validator: RegularExpressionValidator { regularExpression: /^\d{0,4}-?\d{0,2}-?\d{0,2}$/ }
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: 10
                 selectByMouse: true
-                onTextChanged: root.inputEndDate = text
+                Component.onCompleted: text = root.inputEndDate
+                onTextEdited: root.inputEndDate = text
+                onAccepted: root.applyCustomDates()
+              }
+
+              Connections {
+                target: root
+                function onInputEndDateChanged() {
+                  if (endInput.text !== root.inputEndDate) endInput.text = root.inputEndDate
+                }
               }
             }
           }
 
-          // Quick Presets: [This Month] [Last Month] [Last 14d]
+          // Quick Presets (calendar math avoids DST off-by-one bugs)
           RowLayout {
             spacing: 4
 
-            // "This Month"
             Rectangle {
               radius: 3
               color: tmMouse.containsMouse ? root.track : "transparent"
@@ -452,16 +533,12 @@ FloatingWindow {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
                   var now = new Date()
-                  var y = now.getFullYear()
-                  var m = (now.getMonth() + 1 < 10 ? "0" : "") + (now.getMonth() + 1)
-                  var d = (now.getDate() < 10 ? "0" : "") + now.getDate()
-                  root.inputStartDate = y + "-" + m + "-01"
-                  root.inputEndDate = y + "-" + m + "-" + d
+                  root.inputStartDate = root.fmtDate(new Date(now.getFullYear(), now.getMonth(), 1))
+                  root.inputEndDate = root.fmtDate(now)
                 }
               }
             }
 
-            // "Last Month"
             Rectangle {
               radius: 3
               color: lmMouse.containsMouse ? root.track : "transparent"
@@ -487,19 +564,12 @@ FloatingWindow {
                   var now = new Date()
                   var prevMonthLastDay = new Date(now.getFullYear(), now.getMonth(), 0)
                   var prevMonthFirstDay = new Date(prevMonthLastDay.getFullYear(), prevMonthLastDay.getMonth(), 1)
-                  function fmt(dtObj) {
-                    var yr = dtObj.getFullYear()
-                    var mo = (dtObj.getMonth() + 1 < 10 ? "0" : "") + (dtObj.getMonth() + 1)
-                    var dy = (dtObj.getDate() < 10 ? "0" : "") + dtObj.getDate()
-                    return yr + "-" + mo + "-" + dy
-                  }
-                  root.inputStartDate = fmt(prevMonthFirstDay)
-                  root.inputEndDate = fmt(prevMonthLastDay)
+                  root.inputStartDate = root.fmtDate(prevMonthFirstDay)
+                  root.inputEndDate = root.fmtDate(prevMonthLastDay)
                 }
               }
             }
 
-            // "Last 14d"
             Rectangle {
               radius: 3
               color: l14Mouse.containsMouse ? root.track : "transparent"
@@ -523,15 +593,9 @@ FloatingWindow {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
                   var now = new Date()
-                  var past = new Date(now.getTime() - 13 * 86400000)
-                  function fmt(dtObj) {
-                    var yr = dtObj.getFullYear()
-                    var mo = (dtObj.getMonth() + 1 < 10 ? "0" : "") + (dtObj.getMonth() + 1)
-                    var dy = (dtObj.getDate() < 10 ? "0" : "") + dtObj.getDate()
-                    return yr + "-" + mo + "-" + dy
-                  }
-                  root.inputStartDate = fmt(past)
-                  root.inputEndDate = fmt(now)
+                  var past = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 13)
+                  root.inputStartDate = root.fmtDate(past)
+                  root.inputEndDate = root.fmtDate(now)
                 }
               }
             }
@@ -539,7 +603,6 @@ FloatingWindow {
 
           Item { Layout.fillWidth: true }
 
-          // Apply Button
           Rectangle {
             radius: 4
             color: root.accent
@@ -550,7 +613,7 @@ FloatingWindow {
               anchors.centerIn: parent
               textFormat: Text.PlainText
               text: "Apply"
-              color: root.isLightTheme ? "#FFFFFF" : "#0F141C"
+              color: root.accentForeground
               font.family: root.fontFamily
               font.pixelSize: 10
               font.bold: true
@@ -560,15 +623,10 @@ FloatingWindow {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                if (root.inputStartDate && root.inputEndDate) {
-                  provider.setCustomRange(root.inputStartDate, root.inputEndDate)
-                }
-              }
+              onClicked: root.applyCustomDates()
             }
           }
 
-          // Close Drawer Button
           Rectangle {
             radius: 4
             color: closeDrawerMouse.containsMouse ? root.track : "transparent"
@@ -589,13 +647,16 @@ FloatingWindow {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.showDateRangePicker = false
+              onClicked: {
+                root.showDateRangePicker = false
+                windowFocusScope.forceActiveFocus()
+              }
             }
           }
         }
       }
 
-      // KPI Ribbon (4 Cards)
+      // KPI Ribbon (4 Equal-Width Cards)
       RowLayout {
         Layout.fillWidth: true
         spacing: 10
@@ -617,7 +678,7 @@ FloatingWindow {
           value: provider.summary ? provider.formatCost(provider.summary.totalCost) : "$0.00"
           subtitle: provider.summary ? ("Avg " + provider.formatCost(provider.summary.avgDailyCost) + " / day") : ""
           iconText: "$"
-          accentColor: "#10B981"
+          accentColor: root.codexColor
           foregroundColor: root.foreground
           dimColor: root.dim
           isLightTheme: root.isLightTheme
@@ -639,7 +700,7 @@ FloatingWindow {
         KpiCard {
           title: "Cache Efficiency"
           value: provider.summary ? (provider.summary.overallCacheHitRate + "%") : "0%"
-          subtitle: provider.summary ? (provider.formatNumber(provider.summary.totalCacheReadTokens) + " cached tokens saved") : ""
+          subtitle: provider.summary ? (provider.formatNumber(provider.summary.totalCacheReadTokens) + " cached tokens read") : ""
           iconText: "⚡"
           accentColor: root.claudeColor
           foregroundColor: root.foreground
@@ -649,7 +710,7 @@ FloatingWindow {
         }
       }
 
-      // Main Chart: 30-Day Multi-Agent Stacked Timeline
+      // Main Chart
       MonthlyStackedChart {
         id: mainChart
         dailyData: provider.daily || []
@@ -667,21 +728,22 @@ FloatingWindow {
         }
       }
 
-      // Bottom Dual-Pane Row
+      // Bottom Dual-Pane Row (sized to fit without vertical overflow)
       RowLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
+        Layout.minimumHeight: 270
         spacing: 10
 
-        // Left Pane: Heatmap & Workload Share
         ColumnLayout {
           Layout.fillWidth: true
-          Layout.preferredWidth: 5
+          Layout.preferredWidth: 500
           Layout.fillHeight: true
           spacing: 10
 
           ActivityHeatmap {
             heatmapData: provider.heatmap || []
+            selectedDate: provider.selectedDay ? (provider.selectedDay.date || "") : ""
             accentColor: root.accent
             foregroundColor: root.foreground
             dimColor: root.dim
@@ -706,10 +768,9 @@ FloatingWindow {
           }
         }
 
-        // Right Pane: Selected Day Inspector
         ColumnLayout {
           Layout.fillWidth: true
-          Layout.preferredWidth: 4
+          Layout.preferredWidth: 400
           Layout.fillHeight: true
 
           DayInspector {

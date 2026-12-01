@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import glob
@@ -21,8 +22,9 @@ from typing import Any
 
 try:
     import pricing
+    import scanner_common
 except ImportError:
-    from scripts import pricing
+    from scripts import pricing, scanner_common  # type: ignore[no-redef]
 
 
 def default_base_dir() -> Path:
@@ -34,65 +36,26 @@ def expand_path(value: str) -> Path:
 
 
 def date_string(value: dt.date) -> str:
-    return value.strftime("%Y-%m-%d")
+    return scanner_common.date_string(value)
 
 
 def sanitize_plain_text(val: Any, max_len: int = 250) -> str:
     """Sanitize arbitrary strings to safe plain-text by stripping control chars and truncating."""
-    if val is None:
-        return ""
-    text = str(val)
-    # Remove null bytes and non-printable control characters
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", text)
-    # Collapse whitespace and newlines to a single space
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:max_len]
+    return scanner_common.sanitize_plain_text(val, max_len=max_len)
 
 
 def recent_date_strings() -> list[str]:
-    today = dt.datetime.now().date()
-    return [date_string(today - dt.timedelta(days=offset)) for offset in range(6, -1, -1)]
-
-
-_MS_EPOCH_THRESHOLD = 10_000_000_000  # Timestamps above this are assumed milliseconds
+    return scanner_common.recent_date_strings(7)
 
 
 def normalize_timestamp_seconds(value: Any) -> float:
     """Normalize a timestamp value (epoch seconds or ms) to epoch seconds."""
-    if value is None:
-        return 0.0
-    try:
-        v = float(value)
-        return v / 1000.0 if v > _MS_EPOCH_THRESHOLD else v
-    except (TypeError, ValueError):
-        return 0.0
+    sec = scanner_common.normalize_timestamp_seconds(value)
+    return sec if sec is not None else 0.0
 
 
 def local_date_from_timestamp(value: Any) -> str:
-    if value is None:
-        return date_string(dt.datetime.now().date())
-    if isinstance(value, (int, float)):
-        try:
-            seconds = normalize_timestamp_seconds(value)
-            return date_string(dt.datetime.fromtimestamp(seconds).date())
-        except Exception:
-            return date_string(dt.datetime.now().date())
-    raw = str(value).strip()
-    if not raw:
-        return date_string(dt.datetime.now().date())
-    try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if parsed.tzinfo is not None:
-            parsed = parsed.astimezone()
-        return date_string(parsed.date())
-    except Exception:
-        pass
-    try:
-        clean = raw.split(".")[0]
-        parsed = dt.datetime.fromisoformat(clean)
-        return date_string(parsed.date())
-    except Exception:
-        return date_string(dt.datetime.now().date())
+    return scanner_common.local_date_from_timestamp(value)
 
 
 def read_configured_model(base_dir: Path | None = None) -> str:
@@ -112,7 +75,7 @@ def read_configured_model(base_dir: Path | None = None) -> str:
     return "Gemini 3.8 Flash (High)"
 
 
-_MODEL_SELECTION = re.compile(r"Model Selection` from .*? to (.+?)\.\s*(?:No need|$)")
+_MODEL_SELECTION = re.compile(r"Model Selection` from .*? to (.+?)\.\s*(?:No need|$)", re.MULTILINE)
 
 
 def model_from_step_content(content: Any) -> str:
@@ -159,6 +122,11 @@ def empty_result(base_dir: Path | None = None) -> dict[str, Any]:
         "todayTotalTokens": 0,
         "todayTokenCost": 0.0,
         "todayTokensByModel": {},
+        "todayCacheReadTokens": 0,
+        "todayCacheCreationTokens": 0,
+        "todayInputTokens": 0,
+        "todayOutputTokens": 0,
+        "todayCacheHitRate": 0.0,
         "recentDays": [{"date": day, "messageCount": 0, "prompts": 0, "steps": 0} for day in recent_dates],
         "totalPrompts": 0,
         "totalSessions": 0,
@@ -256,10 +224,14 @@ def prune_stale_locks(presence_dir: Path) -> None:
             with open(p, "rb") as f:
                 try:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    p.unlink(missing_ok=True)
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    try:
+                        # Verify inode identity before unlinking to prevent TOCTOU race
+                        if os.fstat(f.fileno()).st_ino == p.stat().st_ino:
+                            p.unlink(missing_ok=True)
+                    finally:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
                 except (BlockingIOError, OSError):
-                    pass  # Still held — skip
+                    pass
         except (FileNotFoundError, OSError):
             pass
 
@@ -270,7 +242,6 @@ def parse_presence(presence_dir: Path) -> set[str]:
     if not presence_dir.exists():
         return active_ids
 
-    flocked_inodes = get_flocked_inodes()
     for p in presence_dir.glob("*.lock"):
         cid = sanitize_plain_text(p.stem, 100)
         if not cid:
@@ -278,32 +249,21 @@ def parse_presence(presence_dir: Path) -> set[str]:
         try:
             with open(p, "rb") as f:
                 try:
-                    # Test lock using non-blocking shared lock (LOCK_SH).
                     # Running agy processes hold an exclusive write lock (LOCK_EX),
-                    # so LOCK_SH will fail with BlockingIOError if and only if agy holds it.
-                    # Multiple concurrent scanner processes (e.g. across multiple monitors)
-                    # can acquire LOCK_SH simultaneously without blocking each other.
+                    # so LOCK_SH fails with BlockingIOError iff an active process holds it.
                     fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-                    # Succeeded in acquiring shared lock: no active process holds it (stale file)
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-                except (BlockingIOError, PermissionError, OSError):
-                    # An exclusive lock is held! Verify against /proc/locks if available
-                    # to guard against any transient contention.
-                    if flocked_inodes is not None:
-                        try:
-                            if p.stat().st_ino in flocked_inodes:
-                                active_ids.add(cid)
-                        except Exception:
-                            active_ids.add(cid)
-                    else:
-                        active_ids.add(cid)
-        except Exception:
+                except BlockingIOError:
+                    active_ids.add(cid)
+                except (PermissionError, OSError):
+                    pass
+        except OSError:
             pass
     return active_ids
 
 
 def is_antigravity_process(pid: int) -> bool:
-    """Verify that process exists and belongs to Antigravity/AGY."""
+    """Verify that process exists and belongs to Antigravity/AGY (fails closed without /proc)."""
     if pid <= 0 or pid == os.getpid():
         return False
     try:
@@ -311,52 +271,62 @@ def is_antigravity_process(pid: int) -> bool:
     except Exception:
         return False
 
+    if not Path("/proc").exists():
+        return False
+
     try:
-        exe = os.readlink(f"/proc/{pid}/exe").lower()
-        if any(k in exe for k in ("agy", "antigravity", "gemini")):
+        exe_name = os.path.basename(os.readlink(f"/proc/{pid}/exe")).lower()
+        if exe_name in ("agy", "antigravity", "antigravity-cli", "gemini") or exe_name.startswith(("agy-", "antigravity-")):
             return True
     except Exception:
         pass
 
     try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").lower()
-        if any(k in cmdline for k in ("agy", "antigravity", "gemini", "antigravity-cli")):
-            return True
+        raw_args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+        argv = [a.decode("utf-8", "replace") for a in raw_args if a]
+        if argv:
+            arg0 = os.path.basename(argv[0]).lower()
+            if arg0 in ("agy", "antigravity", "antigravity-cli", "gemini") or arg0.startswith(("agy-", "antigravity-")):
+                return True
+            if arg0 in ("node", "bun", "deno", "python", "python3") and len(argv) >= 2:
+                arg1_low = argv[1].lower()
+                script_name = os.path.basename(arg1_low)
+                if script_name in ("agy", "antigravity", "antigravity-cli", "gemini") or "/antigravity" in arg1_low:
+                    return True
     except Exception:
         pass
 
-    return not Path("/proc").exists()
+    return False
 
 
 def kill_session(cid: str, base_dir: Path) -> bool:
     """Find process holding lock for conversationId, verify identity, and terminate it cleanly."""
     import signal
-    pids = set()
-    lock_file = base_dir / "presence" / f"{cid}.lock"
+    safe_cid = scanner_common.validate_session_id(cid)
+    if not safe_cid:
+        return False
+    presence_dir = (base_dir / "presence").resolve()
+    lock_file = (presence_dir / f"{safe_cid}.lock").resolve()
+    if lock_file.parent != presence_dir:
+        return False
 
-    # 1. Fast O(1) PID resolution from /proc/locks by inode
+    pids: set[int] = set()
+
+    # 1. Fast O(1) PID resolution from /proc/locks by (dev_major, dev_minor, inode)
     if lock_file.exists():
-        try:
-            target_ino = lock_file.stat().st_ino
-            with open("/proc/locks", "r") as f:
-                for line in f:
-                    parts = line.split()
-                    if len(parts) >= 6 and parts[1] == "FLOCK":
-                        dev_ino = parts[5].split(":")
-                        if len(dev_ino) == 3 and int(dev_ino[2]) == target_ino:
-                            p = int(parts[4])
-                            if p != os.getpid() and is_antigravity_process(p):
-                                pids.add(p)
-        except Exception:
-            pass
+        key = scanner_common.stat_dev_ino(lock_file)
+        if key:
+            flock_map = scanner_common.read_flock_pids_by_dev_ino()
+            for p in flock_map.get(key, ()):
+                if p != os.getpid() and is_antigravity_process(p):
+                    pids.add(p)
 
-    # 2. Fallback to /proc/*/fd/* scan if /proc/locks did not yield PIDs
-    if not pids:
-        target_lock = f"presence/{cid}.lock"
+    # 2. Fallback to /proc/*/fd/* exact resolved path match
+    if not pids and lock_file.exists():
+        target_str = str(lock_file)
         for fd_path in glob.glob("/proc/[0-9]*/fd/*"):
             try:
-                target = os.readlink(fd_path)
-                if target_lock in target:
+                if os.readlink(fd_path) == target_str:
                     p = int(fd_path.split("/")[2])
                     if p != os.getpid() and is_antigravity_process(p):
                         pids.add(p)
@@ -371,53 +341,62 @@ def kill_session(cid: str, base_dir: Path) -> bool:
         except Exception:
             pass
 
-    # Clean up lock file if now released
-    lock_file = base_dir / "presence" / f"{cid}.lock"
-    if lock_file.exists():
-        try:
-            with open(lock_file, "rb") as f:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-            lock_file.unlink(missing_ok=True)
-        except Exception:
-            pass
-
     return killed_any
+
+
+def _read_last_jsonl_line(path: Path) -> str:
+    """Read the last non-empty line of a JSONL file using expanding tail chunks (handles lines >4 KB)."""
+    size = path.stat().st_size
+    if size <= 0:
+        return ""
+    with open(path, "rb") as f:
+        for chunk_size in (4096, 65536, 524288):
+            start = max(0, size - chunk_size)
+            f.seek(start)
+            data = f.read(size - start)
+            lines = [ln.strip() for ln in data.splitlines() if ln.strip()]
+            if not lines:
+                return ""
+            candidate = lines[-1]
+            # If we started at byte 0 or found a newline before candidate, it's a complete line
+            if start == 0 or len(lines) > 1 or data.startswith(b"\n"):
+                return candidate.decode("utf-8", errors="replace")
+            if start == 0:
+                break
+        return ""
 
 
 def check_session_working(cid: str, base_dir: Path) -> bool:
     """Check whether a session is actively executing/thinking or waiting for user input."""
-    # 1. Check sqlite database steps status
-    db_path = base_dir / "conversations" / f"{cid}.db"
+    safe_cid = scanner_common.validate_session_id(cid)
+    if not safe_cid:
+        return False
+    # 1. Check sqlite database steps status (properly closed via contextlib.closing + URI-encoded path)
+    db_path = base_dir / "conversations" / f"{safe_cid}.db"
     if db_path.exists():
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.3) as conn:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.3)) as conn:
                 cur = conn.cursor()
                 cur.execute("SELECT status FROM steps ORDER BY idx DESC LIMIT 1")
                 row = cur.fetchone()
-                if row and row[0] == 2:  # Status 2 = in progress / running
+                if row and row[0] == 2:
                     return True
         except Exception:
             pass
 
-    # 2. Check transcript.jsonl tail
-    tpath = base_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    # 2. Check transcript.jsonl tail (supports lines >4 KB)
+    tpath = base_dir / "brain" / safe_cid / ".system_generated" / "logs" / "transcript.jsonl"
     if tpath.exists():
         try:
-            with open(tpath, "rb") as f:
-                f.seek(max(0, tpath.stat().st_size - 4096))
-                lines = f.readlines()
-                if lines:
-                    last_line = lines[-1].decode("utf-8", errors="replace").strip()
-                    if not last_line and len(lines) > 1:
-                        last_line = lines[-2].decode("utf-8", errors="replace").strip()
-                    if last_line:
-                        data = json.loads(last_line)
-                        step_type = data.get("type", "")
-                        if step_type in ("USER_INPUT", "GENERIC"):
-                            return True
-                        if step_type == "PLANNER_RESPONSE" and data.get("tool_calls"):
-                            return True
+            last_line = _read_last_jsonl_line(tpath)
+            if last_line:
+                data = json.loads(last_line)
+                step_type = data.get("type", "")
+                if step_type in ("USER_INPUT", "GENERIC"):
+                    return True
+                if step_type == "PLANNER_RESPONSE" and data.get("tool_calls"):
+                    return True
         except Exception:
             pass
 
@@ -429,8 +408,9 @@ def parse_transcripts(
     today_str: str = "",
     recent_dates: list[str] | None = None,
     default_model: str = "Gemini 3.8 Flash (High)",
-    base_dir: Path | None = None
-) -> tuple[Counter, dict[str, dict[str, Any]], list[dict[str, Any]], str, dict[str, float]]:
+    base_dir: Path | None = None,
+    extra_brain_dirs: list[Path] | None = None,
+) -> tuple[Counter, dict[str, dict[str, Any]], list[dict[str, Any]], str, dict[str, float], dict[str, Any]]:
     tool_counter: Counter = Counter()
     models_stats: dict[str, dict[str, Any]] = {}
     latest_model = default_model
@@ -439,14 +419,29 @@ def parse_transcripts(
     today_input_tokens: int = 0
     today_output_tokens: int = 0
     today_token_cost: float = 0.0
+    transcript_prompts_by_conv: dict[str, dict[str, int]] = {}
+    daily_steps_total: Counter = Counter()
 
-    if not brain_dir.exists():
+    all_brain_dirs: list[Path] = []
+    seen_bd: set[str] = set()
+    for bd in [brain_dir] + list(extra_brain_dirs or []):
+        try:
+            key = str(bd.resolve())
+        except OSError:
+            key = str(bd)
+        if key not in seen_bd and bd.exists():
+            seen_bd.add(key)
+            all_brain_dirs.append(bd)
+
+    if not all_brain_dirs:
         extra_empty = {
             "todayCacheReadTokens": 0,
             "todayCacheHitRate": 0.0,
             "todayInputTokens": 0,
             "todayOutputTokens": 0,
-            "todayTokenCost": 0.0
+            "todayTokenCost": 0.0,
+            "transcriptPromptsByConv": {},
+            "dailySteps": {},
         }
         return tool_counter, models_stats, [], latest_model, today_tokens_by_model, extra_empty
 
@@ -467,20 +462,25 @@ def parse_transcripts(
     cache_dirty = False
 
     try:
-        transcript_files = list(brain_dir.glob("*/.system_generated/logs/transcript.jsonl"))
-        transcript_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        file_entries: list[tuple[float, int, Path]] = []
+        for bd in all_brain_dirs:
+            for p in bd.glob("*/.system_generated/logs/transcript.jsonl"):
+                try:
+                    st = p.stat()
+                    file_entries.append((st.st_mtime, st.st_size, p))
+                except OSError:
+                    continue
+        file_entries.sort(key=lambda item: item[0], reverse=True)
 
         found_latest_model = False
+        seen_conv_ids: set[str] = set()
 
-        for p in transcript_files:
+        for mtime, size, p in file_entries:
             conv_id = sanitize_plain_text(p.parent.parent.parent.name, 100)
-            file_key = str(p)
-            try:
-                st = p.stat()
-                mtime = st.st_mtime
-                size = st.st_size
-            except Exception:
+            if conv_id in seen_conv_ids:
                 continue
+            seen_conv_ids.add(conv_id)
+            file_key = str(p)
 
             cached_entry = cache.get(file_key)
             if (
@@ -656,17 +656,20 @@ def parse_transcripts(
             if today_tok > 0:
                 today_tokens_by_model[entry_model] = today_tokens_by_model.get(entry_model, 0) + today_tok
 
+            if prompts_by_date:
+                transcript_prompts_by_conv[conv_id] = {str(k): int(v) for k, v in prompts_by_date.items() if k and int(v) > 0}
+            for d_key, s_cnt in steps_by_date.items():
+                if d_key and int(s_cnt) > 0:
+                    daily_steps_total[str(d_key)] += int(s_cnt)
+
     except Exception:
         pass
 
     # Save cache if updated
     if cache_dirty and cache_file:
         try:
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_c = cache_file.with_suffix(".tmp")
-            with open(tmp_c, "w", encoding="utf-8") as f:
-                json.dump(cache, f)
-            tmp_c.replace(cache_file)
+            scanner_common.ensure_private_dir(cache_file.parent)
+            scanner_common.atomic_write_json(cache_file, cache, mode=0o600, allow_nan=False)
         except Exception:
             pass
 
@@ -723,67 +726,234 @@ def parse_transcripts(
         "todayInputTokens": today_input_tokens,
         "todayOutputTokens": today_output_tokens,
         "todayTokenCost": round(today_token_cost, 4),
+        "transcriptPromptsByConv": transcript_prompts_by_conv,
+        "dailySteps": dict(daily_steps_total),
     }
 
     return tool_counter, formatted_models, model_list, latest_model, today_tokens_by_model, extra_stats
 
 
 def read_presence_pids(presence_dir: Path) -> dict[str, int]:
-    """Map active conversation IDs to process PIDs via /proc/locks."""
-    ino_to_pid: dict[int, int] = {}
-    try:
-        with open("/proc/locks", "r") as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE":
-                    pid = int(parts[4])
-                    dev_ino = parts[5].split(":")
-                    if len(dev_ino) == 3:
-                        ino_to_pid[int(dev_ino[2])] = pid
-    except Exception:
-        pass
-
+    """Map active conversation IDs to process PIDs via /proc/locks (major, minor, inode)."""
+    flock_map = scanner_common.read_flock_pids_by_dev_ino()
     cid_pids: dict[str, int] = {}
     if presence_dir.exists():
         for p in presence_dir.glob("*.lock"):
             cid = p.stem
+            key = scanner_common.stat_dev_ino(p)
+            if key and key in flock_map:
+                pids = sorted(pid for pid in flock_map[key] if pid != os.getpid())
+                if pids:
+                    cid_pids[cid] = pids[0]
+    return cid_pids
+
+
+def discover_acp_data_dirs() -> tuple[list[Path], dict[Path, list[int]]]:
+    """Discover T3 Code / ACP Antigravity data dirs and any running `agy acp` PIDs."""
+    extra_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    acp_pids_by_dir: dict[Path, list[int]] = {}
+
+    def _register_dir(d: Path) -> Path | None:
+        try:
+            rd = d.resolve()
+        except OSError:
+            return None
+        if not rd.exists() or not rd.is_dir():
+            return None
+        if rd not in seen_dirs:
+            seen_dirs.add(rd)
+            extra_dirs.append(rd)
+        return rd
+
+    # 1. Running `agy acp --gemini-dir <G> [--app-data-dir <A>]` processes
+    if Path("/proc").exists():
+        self_pid = os.getpid()
+        try:
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    pid = int(entry.name)
+                    if pid == self_pid:
+                        continue
+                    try:
+                        raw = Path(f"/proc/{entry.name}/cmdline").read_bytes()
+                    except OSError:
+                        continue
+                    if not raw:
+                        continue
+                    argv = [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+                    if len(argv) < 2:
+                        continue
+                    exe0 = os.path.basename(argv[0]).lower()
+                    if not (exe0 in ("agy", "antigravity", "antigravity-cli") or exe0.startswith(("agy-", "antigravity-"))):
+                        continue
+                    if "acp" not in argv[1:4]:
+                        continue
+
+                    gemini_dir = ""
+                    app_data_dir = "antigravity-acp"
+                    i = 1
+                    while i < len(argv):
+                        arg = argv[i]
+                        if arg == "--gemini-dir" and i + 1 < len(argv):
+                            gemini_dir = argv[i + 1]
+                            i += 2
+                            continue
+                        if arg.startswith("--gemini-dir="):
+                            gemini_dir = arg.split("=", 1)[1]
+                        elif arg == "--app-data-dir" and i + 1 < len(argv):
+                            app_data_dir = argv[i + 1]
+                            i += 2
+                            continue
+                        elif arg.startswith("--app-data-dir="):
+                            app_data_dir = arg.split("=", 1)[1]
+                        i += 1
+
+                    if gemini_dir:
+                        g_path = Path(os.path.expanduser(gemini_dir))
+                        a_path = Path(app_data_dir)
+                        cand = a_path if a_path.is_absolute() else (g_path / app_data_dir)
+                        rd = _register_dir(cand)
+                        if rd is not None:
+                            acp_pids_by_dir.setdefault(rd, []).append(pid)
+        except OSError:
+            pass
+
+    # 2. Persisted T3 Code Antigravity ACP directories (even when T3 Code is idle/closed)
+    t3_root = Path(os.environ.get("T3_USERDATA_DIR") or (Path.home() / ".t3" / "userdata"))
+    t3_agy_root = t3_root / "providers" / "antigravity"
+    if t3_agy_root.exists():
+        try:
+            for cand in t3_agy_root.glob("*/antigravity-acp"):
+                _register_dir(cand)
+        except OSError:
+            pass
+
+    return extra_dirs, acp_pids_by_dir
+
+
+def _open_summaries_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open conversation_summaries.db read-only, preferring live WAL view over immutable."""
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        return sqlite3.connect(uri, uri=True, timeout=0.5)
+    except sqlite3.OperationalError:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+        return sqlite3.connect(uri, uri=True, timeout=0.5)
+
+
+def detect_acp_active_sessions(
+    acp_pids_by_dir: dict[Path, list[int]],
+    now: float | None = None,
+    idle_open_window_s: float = 900.0,
+) -> tuple[set[str], set[str], dict[str, int]]:
+    """Detect active/working Antigravity ACP conversations hosted by running `agy acp` daemons."""
+    active_ids: set[str] = set()
+    working_ids: set[str] = set()
+    acp_pids: dict[str, int] = {}
+    now_ts = time.time() if now is None else now
+
+    for data_dir, pids in acp_pids_by_dir.items():
+        if not pids or not data_dir.exists():
+            continue
+        primary_pid = pids[0]
+        subagent_cids: set[str] = set()
+        killed_cids: set[str] = set()
+
+        # 1. Read live conversation_summaries.db (including WAL) for running/waiting status
+        sum_db = data_dir / "conversation_summaries.db"
+        if sum_db.exists():
             try:
-                ino = p.stat().st_ino
-                if ino in ino_to_pid:
-                    cid_pids[cid] = ino_to_pid[ino]
+                with contextlib.closing(_open_summaries_readonly(sum_db)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+                    cur.execute("PRAGMA table_info(conversation_summaries)")
+                    cols = {r[1] for r in cur.fetchall()}
+                    select_cols = ["conversation_id"]
+                    for opt in ("status", "not_fully_idle", "killed", "parent_conversation_id", "nesting_depth"):
+                        if opt in cols:
+                            select_cols.append(opt)
+                    cur.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries")
+                    for row in cur:
+                        cid = sanitize_plain_text(row["conversation_id"], 100)
+                        if not cid:
+                            continue
+                        is_killed = bool(row["killed"]) if "killed" in cols else False
+                        if is_killed:
+                            killed_cids.add(cid)
+                            continue
+                        parent_cid = str(row["parent_conversation_id"] or "") if "parent_conversation_id" in cols else ""
+                        nesting = int(row["nesting_depth"] or 0) if "nesting_depth" in cols else 0
+                        if parent_cid or nesting > 0:
+                            subagent_cids.add(cid)
+                        status_val = str(row["status"] or "") if "status" in cols else ""
+                        not_idle = bool(row["not_fully_idle"]) if "not_fully_idle" in cols else False
+                        if status_val == "CASCADE_RUN_STATUS_RUNNING" or not_idle:
+                            active_ids.add(cid)
+                            working_ids.add(cid)
+                            acp_pids[cid] = primary_pid
+                        elif "WAITING" in status_val.upper():
+                            active_ids.add(cid)
+                            acp_pids[cid] = primary_pid
             except Exception:
                 pass
-    return cid_pids
+
+        # 2. Check open conversations/<cid>.db fds held by running `agy acp` process(es)
+        conv_prefix = str((data_dir / "conversations").resolve()) + os.sep
+        for pid in pids:
+            fd_dir = Path(f"/proc/{pid}/fd")
+            if not fd_dir.exists():
+                continue
+            try:
+                with os.scandir(fd_dir) as fds:
+                    for fd_entry in fds:
+                        try:
+                            target = os.readlink(fd_entry.path)
+                        except OSError:
+                            continue
+                        if not target.startswith(conv_prefix):
+                            continue
+                        fname = os.path.basename(target)
+                        cid = ""
+                        if fname.endswith(".db"):
+                            cid = fname[:-3]
+                        elif fname.endswith(".db-wal"):
+                            cid = fname[:-7]
+                        else:
+                            continue
+                        cid = sanitize_plain_text(cid, 100)
+                        if not cid or cid in killed_cids:
+                            continue
+                        if check_session_working(cid, data_dir):
+                            active_ids.add(cid)
+                            working_ids.add(cid)
+                            acp_pids[cid] = pid
+                        elif cid not in subagent_cids:
+                            # Recently-active top-level conversation still open in agy acp -> Waiting
+                            try:
+                                db_p = data_dir / "conversations" / f"{cid}.db"
+                                wal_p = data_dir / "conversations" / f"{cid}.db-wal"
+                                latest_m = 0.0
+                                if db_p.exists():
+                                    latest_m = max(latest_m, db_p.stat().st_mtime)
+                                if wal_p.exists():
+                                    latest_m = max(latest_m, wal_p.stat().st_mtime)
+                                if latest_m > 0 and 0 <= now_ts - latest_m <= idle_open_window_s:
+                                    active_ids.add(cid)
+                                    acp_pids.setdefault(cid, pid)
+                            except OSError:
+                                pass
+            except OSError:
+                continue
+
+    return active_ids, working_ids, acp_pids
 
 
 def group_session_hierarchy(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group subagent sessions hierarchically directly under their parent sessions."""
-    if not sessions:
-        return []
-
-    by_id = {s["conversationId"]: s for s in sessions if s.get("conversationId")}
-    parent_to_children: dict[str, list[dict[str, Any]]] = {}
-    standalone: list[dict[str, Any]] = []
-
-    for s in sessions:
-        parent_id = s.get("parentConversationId")
-        if s.get("isSubagent") and parent_id and parent_id in by_id:
-            parent_to_children.setdefault(parent_id, []).append(s)
-        else:
-            standalone.append(s)
-
-    result: list[dict[str, Any]] = []
-    for s in standalone:
-        result.append(s)
-        cid = s.get("conversationId")
-        if cid and cid in parent_to_children:
-            for child in parent_to_children[cid]:
-                child_copy = dict(child)
-                child_copy["indent"] = 1
-                child_copy["isSubagent"] = True
-                result.append(child_copy)
-
-    return result
+    return scanner_common.group_session_hierarchy(sessions)
 
 
 def format_hours_duration(hours: float) -> str:
@@ -813,6 +983,8 @@ def compute_bucket_forecast(rem_pct: float, burn_rate: float, reset_time_str: st
     if reset_time_str:
         try:
             reset_dt = dt.datetime.fromisoformat(reset_time_str.replace("Z", "+00:00"))
+            if reset_dt.tzinfo is None:
+                reset_dt = reset_dt.replace(tzinfo=dt.timezone.utc)
             now_dt = dt.datetime.now(dt.timezone.utc)
             hours_until_reset = max(0.0, (reset_dt - now_dt).total_seconds() / 3600.0)
         except Exception:
@@ -849,18 +1021,19 @@ def compute_bucket_forecast(rem_pct: float, burn_rate: float, reset_time_str: st
     return burn_text, forecast_text, status
 
 
-def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> dict[str, float]:
-    """Record timestamped snapshot of quota fractions and calculate hourly burn rates per bucket."""
+def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]], record_new: bool = False) -> dict[str, float]:
+    """Read timestamped quota snapshots, optionally record a fresh sample, and calculate hourly burn rates."""
     now = time.time()
     snapshots_path = base_dir / "cache" / "quota_snapshots.json"
-    snapshots_path.parent.mkdir(parents=True, exist_ok=True)
 
     current_snapshot = {}
     for g in raw_groups:
         for b in g.get("buckets", []):
             b_id = sanitize_plain_text(b.get("id", ""), 50)
             if b_id:
-                rem_frac = float(b.get("remaining_fraction", 1.0))
+                rem_frac = scanner_common.safe_float(b.get("remaining_fraction"), 1.0)
+                if rem_frac is None:
+                    rem_frac = 1.0
                 current_snapshot[b_id] = round(min(1.0, max(0.0, rem_frac)), 4)
 
     if not current_snapshot:
@@ -872,50 +1045,43 @@ def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> 
             with open(snapshots_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, list):
-                    # Retain snapshots from the last 48 hours
                     cutoff = now - 48 * 3600
-                    snapshots = [s for s in data if isinstance(s, dict) and s.get("timestamp", 0) > cutoff]
+                    snapshots = [s for s in data if isinstance(s, dict) and float(s.get("timestamp", 0)) > cutoff]
         except Exception:
             snapshots = []
 
-    # If the last snapshot is very recent (< 60s), update it in place; otherwise append
-    if snapshots and (now - snapshots[-1].get("timestamp", 0) < 60):
-        snapshots[-1]["buckets"] = current_snapshot
-    else:
-        snapshots.append({"timestamp": now, "buckets": current_snapshot})
+    if record_new or not snapshots:
+        if snapshots and (0 <= now - float(snapshots[-1].get("timestamp", 0)) < 60):
+            snapshots[-1]["buckets"] = current_snapshot
+        else:
+            snapshots.append({"timestamp": now, "buckets": current_snapshot})
+        try:
+            scanner_common.ensure_private_dir(snapshots_path.parent)
+            scanner_common.atomic_write_json(snapshots_path, snapshots[-120:], mode=0o600, allow_nan=False)
+        except Exception:
+            pass
 
-    # Save snapshots (capped at 120 items)
-    try:
-        tmp_snap = snapshots_path.with_suffix(".tmp")
-        with open(tmp_snap, "w", encoding="utf-8") as f:
-            json.dump(snapshots[-120:], f)
-        tmp_snap.replace(snapshots_path)
-    except Exception:
-        pass
-
-    # Compute burn rate per bucket (% used per hour)
     burn_rates: dict[str, float] = {}
     for b_id, current_frac in current_snapshot.items():
         baseline_snap = None
         best_delta_t = 0.0
 
-        for s in reversed(snapshots[:-1]):
-            t_diff = now - s.get("timestamp", 0)
-            if t_diff < 180:  # less than 3 minutes, too noisy
+        for s in reversed(snapshots):
+            t_diff = now - float(s.get("timestamp", 0))
+            if t_diff < 180:
                 continue
-            prev_frac = s.get("buckets", {}).get(b_id)
+            prev_frac = (s.get("buckets") or {}).get(b_id)
             if prev_frac is None:
                 continue
-            # If a reset occurred (previous remaining was noticeably lower than current), stop traversing back
             if prev_frac < current_frac - 0.05:
                 break
             baseline_snap = s
             best_delta_t = t_diff
-            if 3600 <= t_diff <= 7200:  # ideal ~1 hour baseline
+            if t_diff >= 3600:
                 break
 
         burn_rate = 0.0
-        if baseline_snap and best_delta_t >= 300:  # minimum 5 minutes of separation
+        if baseline_snap and best_delta_t >= 300:
             prev_frac = baseline_snap.get("buckets", {}).get(b_id, current_frac)
             frac_used = max(0.0, prev_frac - current_frac)
             hours = best_delta_t / 3600.0
@@ -966,17 +1132,19 @@ def record_quota_failure(base_dir: Path, error_msg: str = "") -> float:
     backoff_seconds = min(300.0, 30.0 * (2.0 ** min(count - 1, 4)))
     next_allowed = now + backoff_seconds
     try:
-        backoff_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = backoff_file.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({
+        scanner_common.ensure_private_dir(backoff_file.parent)
+        scanner_common.atomic_write_json(
+            backoff_file,
+            {
                 "last_failure": now,
                 "failure_count": count,
                 "backoff_seconds": backoff_seconds,
                 "next_allowed": next_allowed,
-                "last_error": sanitize_plain_text(error_msg, 120)
-            }, f)
-        tmp.replace(backoff_file)
+                "last_error": sanitize_plain_text(error_msg, 120),
+            },
+            mode=0o600,
+            allow_nan=False,
+        )
     except Exception:
         pass
     return backoff_seconds
@@ -1091,11 +1259,9 @@ def bg_refresh_quota(base_dir: Path) -> None:
             payload = json.loads(res.stdout)
             cmd_data = payload.get("command", {}).get("data", {})
             if isinstance(cmd_data, dict) and "groups" in cmd_data and len(cmd_data["groups"]) > 0:
-                tmp_cache = cache_path.with_suffix(".tmp")
-                with open(tmp_cache, "w", encoding="utf-8") as f:
-                    json.dump(cmd_data, f)
-                tmp_cache.replace(cache_path)
-                update_quota_snapshots(base_dir, cmd_data.get("groups", []))
+                scanner_common.ensure_private_dir(cache_path.parent)
+                scanner_common.atomic_write_json(cache_path, cmd_data, mode=0o600, allow_nan=False)
+                update_quota_snapshots(base_dir, cmd_data.get("groups", []), record_new=True)
                 record_quota_success(base_dir)
                 return
         record_quota_failure(base_dir, res.stderr or res.stdout or f"exit {res.returncode}")
@@ -1156,10 +1322,9 @@ def fetch_agy_usage_quota(base_dir: Path, force: bool = False) -> dict[str, Any]
             cmd_data = payload.get("command", {}).get("data", {})
             if isinstance(cmd_data, dict) and "groups" in cmd_data and len(cmd_data["groups"]) > 0:
                 try:
-                    tmp_cache = cache_path.with_suffix(".tmp")
-                    with open(tmp_cache, "w", encoding="utf-8") as f:
-                        json.dump(cmd_data, f)
-                    tmp_cache.replace(cache_path)
+                    scanner_common.ensure_private_dir(cache_path.parent)
+                    scanner_common.atomic_write_json(cache_path, cmd_data, mode=0o600, allow_nan=False)
+                    update_quota_snapshots(base_dir, cmd_data.get("groups", []), record_new=True)
                     record_quota_success(base_dir)
                 except Exception:
                     pass
@@ -1195,12 +1360,14 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                 "name": "Gemini Models",
                 "description": "Models within this group: Gemini Flash, Gemini Pro",
                 "color": "#38BDF8",
+                "placeholder": True,
                 "buckets": [
                     {
                         "id": "gemini-weekly",
                         "name": "Weekly Limit Remaining",
                         "label": "Weekly Limit",
                         "window": "weekly",
+                        "placeholder": True,
                         "remainingFraction": 1.0,
                         "remainingPercent": 100,
                         "usedPercent": 0,
@@ -1209,7 +1376,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "color": "#38BDF8",
                         "burnRatePerHour": 0.0,
                         "burnRateText": "",
-                        "forecastText": "Paced to reset",
+                        "forecastText": "Waiting on first check…",
                         "forecastStatus": "stable"
                     },
                     {
@@ -1217,6 +1384,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "name": "Five Hour Limit Remaining",
                         "label": "5-Hour Limit",
                         "window": "5h",
+                        "placeholder": True,
                         "remainingFraction": 1.0,
                         "remainingPercent": 100,
                         "usedPercent": 0,
@@ -1225,7 +1393,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "color": "#38BDF8",
                         "burnRatePerHour": 0.0,
                         "burnRateText": "",
-                        "forecastText": "Paced to reset",
+                        "forecastText": "Waiting on first check…",
                         "forecastStatus": "stable"
                     }
                 ]
@@ -1234,12 +1402,14 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                 "name": "Claude and GPT models",
                 "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
                 "color": "#D97757",
+                "placeholder": True,
                 "buckets": [
                     {
                         "id": "3p-weekly",
                         "name": "Weekly Limit Remaining",
                         "label": "Weekly Limit",
                         "window": "weekly",
+                        "placeholder": True,
                         "remainingFraction": 1.0,
                         "remainingPercent": 100,
                         "usedPercent": 0,
@@ -1248,7 +1418,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "color": "#D97757",
                         "burnRatePerHour": 0.0,
                         "burnRateText": "",
-                        "forecastText": "Paced to reset",
+                        "forecastText": "Waiting on first check…",
                         "forecastStatus": "stable"
                     },
                     {
@@ -1256,6 +1426,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "name": "Five Hour Limit Remaining",
                         "label": "5-Hour Limit",
                         "window": "5h",
+                        "placeholder": True,
                         "remainingFraction": 1.0,
                         "remainingPercent": 100,
                         "usedPercent": 0,
@@ -1264,7 +1435,7 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
                         "color": "#D97757",
                         "burnRatePerHour": 0.0,
                         "burnRateText": "",
-                        "forecastText": "Paced to reset",
+                        "forecastText": "Waiting on first check…",
                         "forecastStatus": "stable"
                     }
                 ]
@@ -1282,13 +1453,25 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
             b_id = sanitize_plain_text(b.get("id", ""), 50)
             b_name = sanitize_plain_text(b.get("name", "Limit"), 100)
             b_win = sanitize_plain_text(b.get("window", ""), 20)
-            rem_frac = float(b.get("remaining_fraction", 1.0))
+            rem_frac = scanner_common.safe_float(b.get("remaining_fraction"), 1.0)
+            if rem_frac is None:
+                rem_frac = 1.0
             rem_frac = min(1.0, max(0.0, rem_frac))
             rem_pct = min(100, max(0, round(rem_frac * 100)))
             used_pct = 100 - rem_pct
             reset_time = sanitize_plain_text(b.get("reset_time", ""), 60)
 
-            label = "Weekly Limit" if "weekly" in b_win.lower() or "weekly" in b_name.lower() else "5-Hour Limit"
+            win_low = (b_win + " " + b_name).lower()
+            if "week" in win_low:
+                label = "Weekly Limit"
+            elif "month" in win_low:
+                label = "Monthly Limit"
+            elif "day" in win_low or "24h" in win_low:
+                label = "Daily Limit"
+            elif "5h" in win_low or "five hour" in win_low or "5-hour" in win_low or "session" in win_low:
+                label = "5-Hour Limit"
+            else:
+                label = b_name or "Limit"
 
             burn_rate = burn_rates.get(b_id, 0.0)
             burn_text, forecast_text, forecast_status = compute_bucket_forecast(rem_pct, burn_rate, reset_time)
@@ -1437,31 +1620,27 @@ def check_and_send_quota_notifications(
                     "--app-name", "antigravity-usage",
                     "-u", urgency,
                     "-g", "󰢌",
+                    "--",
                     headline,
-                    details
+                    details,
                 ]
 
+                delivered = False
                 try:
-                    subprocess.run(cmd, capture_output=True, timeout=4)
-                    group_state["alert_active"] = True
+                    delivered = subprocess.run(cmd, capture_output=True, timeout=4).returncode == 0
+                except Exception:
+                    delivered = False
+                group_state["alert_active"] = True
+                if delivered:
                     group_state["last_notified_pct"] = min_pct
                     group_state["last_notified_time"] = now
-                    state_data[g_name] = group_state
-                    modified = True
-                except Exception:
-                    pass
-            elif not was_low:
-                # In case notification delivery failed, mark active to avoid tight retry loop
-                group_state["alert_active"] = True
                 state_data[g_name] = group_state
                 modified = True
 
         if modified:
             try:
-                tmp_state = state_path.with_suffix(".tmp")
-                with open(tmp_state, "w", encoding="utf-8") as f:
-                    json.dump(state_data, f, indent=2)
-                tmp_state.replace(state_path)
+                scanner_common.ensure_private_dir(state_path.parent)
+                scanner_common.atomic_write_json(state_path, state_data, mode=0o600, allow_nan=False, indent=2)
             except Exception:
                 pass
     finally:
@@ -1472,41 +1651,47 @@ def check_and_send_quota_notifications(
             pass
 
 
-def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None) -> dict[str, Any]:
-    if not base_dir.exists():
+def scan(
+    base_dir: Path,
+    force: bool = False,
+    alert_threshold: int | None = None,
+    extra_dirs: list[Path] | None = None,
+) -> dict[str, Any]:
+    acp_pids_by_dir: dict[Path, list[int]] = {}
+    if extra_dirs is None:
+        is_default_base = False
+        try:
+            is_default_base = base_dir.resolve() == default_base_dir().resolve()
+        except OSError:
+            is_default_base = False
+        if is_default_base:
+            discovered_extra, acp_pids_by_dir = discover_acp_data_dirs()
+            extra_data_dirs = [d for d in discovered_extra if d != base_dir.resolve()]
+        else:
+            extra_data_dirs = []
+    else:
+        extra_data_dirs = [d for d in extra_dirs if d.exists()]
+
+    if not base_dir.exists() and not extra_data_dirs:
         return empty_result(base_dir)
+
+    all_data_dirs = ([base_dir] if base_dir.exists() else []) + extra_data_dirs
 
     # Deduplicate concurrent scans across multi-monitor setups (TTL: 1.5s)
     scan_cache_path = base_dir / "cache" / "scanner_cache.json"
     if not force and scan_cache_path.exists():
         try:
             mtime = scan_cache_path.stat().st_mtime
-            if time.time() - mtime < 1.5:
+            if 0 <= time.time() - mtime < 1.5:
                 with open(scan_cache_path, "r", encoding="utf-8") as f:
                     cached = json.load(f)
                     if isinstance(cached, dict) and cached.get("ready"):
                         if alert_threshold is not None:
-                            check_and_send_quota_notifications(base_dir, cached.get("quotaGroups", []), threshold_pct=alert_threshold)
-                        if "todayTokenCost" not in cached or cached.get("todayTokenCost") is None:
-                            tok = int(cached.get("todayTotalTokens", 0))
-                            c = estimate_antigravity_token_cost(
-                                cached.get("currentModel", "Gemini 3.8 Flash (High)"),
-                                int(cached.get("todayInputTokens", 0)),
-                                int(cached.get("todayOutputTokens", 0)),
-                                int(cached.get("todayCacheReadTokens", 0))
-                            )
-                            if tok > 0 and c <= 0.0:
-                                c = estimate_antigravity_token_cost(
-                                    cached.get("currentModel", "Gemini 3.8 Flash (High)"),
-                                    int(tok * 0.8),
-                                    int(tok * 0.2)
-                                )
-                            cached["todayTokenCost"] = round(c, 2)
+                            check_and_send_quota_notifications(base_dir, scanner_common.real_quota_groups(cached.get("quotaGroups", [])), threshold_pct=alert_threshold)
                         return cached
         except Exception:
             pass
 
-    db_path = base_dir / "conversation_summaries.db"
     history_path = base_dir / "history.jsonl"
     presence_dir = base_dir / "presence"
     brain_dir = base_dir / "brain"
@@ -1524,13 +1709,48 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
     active_lock_ids = parse_presence(presence_dir)
     presence_pids = read_presence_pids(presence_dir)
 
-    # 2. Parse History JSONL
-    daily_prompts, total_prompts_hist, recent_prompts, ws_counter = parse_history_file(history_path, recent_dates)
+    # Also detect active/working Antigravity ACP conversations (e.g. T3 Code)
+    acp_active_ids, acp_working_ids, acp_pids = detect_acp_active_sessions(acp_pids_by_dir)
+    active_lock_ids |= acp_active_ids
+    for cid, pid in acp_pids.items():
+        presence_pids.setdefault(cid, pid)
+
+    # 2. Parse History JSONL (across primary and any extra dirs that have history.jsonl)
+    daily_prompts: dict[str, int] = {d: 0 for d in recent_dates}
+    total_prompts_hist = 0
+    recent_prompts: list[dict[str, Any]] = []
+    ws_counter: Counter = Counter()
+    history_conv_ids: set[str] = set()
+    for d_root in all_data_dirs:
+        h_path = d_root / "history.jsonl"
+        if not h_path.exists():
+            continue
+        dp, tp, rp, wc = parse_history_file(h_path, recent_dates)
+        for day_k, cnt in dp.items():
+            daily_prompts[day_k] = daily_prompts.get(day_k, 0) + cnt
+        total_prompts_hist += tp
+        recent_prompts.extend(rp)
+        ws_counter.update(wc)
+        for p_item in rp:
+            cid_h = p_item.get("conversationId", "")
+            if cid_h:
+                history_conv_ids.add(cid_h)
 
     # 3. Parse Transcripts for Tool Calls, Models & Model List (cached & incremental)
+    extra_brain_dirs = [d / "brain" for d in extra_data_dirs if (d / "brain").exists()]
     tool_counter, model_usage_dict, model_list, latest_model, today_tokens_by_model, extra_stats = parse_transcripts(
-        brain_dir, today_str, recent_dates, default_model=configured_model, base_dir=base_dir
+        brain_dir, today_str, recent_dates, default_model=configured_model, base_dir=base_dir,
+        extra_brain_dirs=extra_brain_dirs,
     )
+
+    # Merge transcript-derived USER_INPUT prompt counts for conversations not in history.jsonl (e.g., T3 Code ACP)
+    for conv_id, p_by_date in (extra_stats.get("transcriptPromptsByConv") or {}).items():
+        if conv_id in history_conv_ids:
+            continue
+        for day_k, cnt in p_by_date.items():
+            total_prompts_hist += int(cnt)
+            if day_k in daily_prompts:
+                daily_prompts[day_k] += int(cnt)
 
     # 4. Fetch real quota data from agy CLI /usage
     raw_quota = fetch_agy_usage_quota(base_dir, force=force)
@@ -1541,6 +1761,7 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
 
     # 5. Build Unified Session Registry
     conv_map: dict[str, dict[str, Any]] = {}
+    cid_base_dir: dict[str, Path] = {}
 
     # (a) Build conv_map from already-parsed history prompts (avoids re-reading history.jsonl)
     for prompt in recent_prompts:
@@ -1570,26 +1791,61 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
             if ws:
                 conv_map[cid]["workspace"] = ws
 
-    # (b) Inspect conversations/*.db for step counts and file modification time
-    conv_dir = base_dir / "conversations"
-    if conv_dir.exists():
+    # (b) Inspect conversations/*.db across all data dirs (cached by mtime+size, connections closed cleanly)
+    step_cache_path = base_dir / "cache" / "conv_steps_cache.json"
+    step_cache: dict[str, Any] = {}
+    try:
+        if step_cache_path.exists():
+            with open(step_cache_path, "r", encoding="utf-8") as sf:
+                loaded_sc = json.load(sf)
+                if isinstance(loaded_sc, dict):
+                    step_cache = loaded_sc
+    except Exception:
+        step_cache = {}
+    step_cache_dirty = False
+    seen_db_keys: set[str] = set()
+
+    for d_root in all_data_dirs:
+        conv_dir = d_root / "conversations"
+        if not conv_dir.exists():
+            continue
         try:
             for db_file in conv_dir.glob("*.db"):
                 cid = sanitize_plain_text(db_file.stem, 100)
                 if not cid:
                     continue
-                mtime = db_file.stat().st_mtime
-                step_count = 0
                 try:
-                    with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=0.2) as conn:
-                        cur = conn.cursor()
-                        cur.execute("SELECT count(*) FROM steps")
-                        row = cur.fetchone()
-                        if row:
-                            step_count = int(row[0] or 0)
-                except Exception:
-                    pass
+                    st = db_file.stat()
+                    mtime, size = st.st_mtime, st.st_size
+                except OSError:
+                    continue
+                wal_p = db_file.with_name(db_file.name + "-wal")
+                if wal_p.exists():
+                    try:
+                        mtime = max(mtime, wal_p.stat().st_mtime)
+                    except OSError:
+                        pass
+                dkey = str(db_file)
+                seen_db_keys.add(dkey)
+                c_ent = step_cache.get(dkey)
+                if isinstance(c_ent, dict) and c_ent.get("mtime") == mtime and c_ent.get("size") == size:
+                    step_count = int(c_ent.get("steps", 0))
+                else:
+                    step_count = 0
+                    try:
+                        uri = f"{db_file.resolve().as_uri()}?mode=ro"
+                        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as conn:
+                            cur = conn.cursor()
+                            cur.execute("SELECT count(*) FROM steps")
+                            row = cur.fetchone()
+                            if row:
+                                step_count = int(row[0] or 0)
+                    except Exception:
+                        pass
+                    step_cache[dkey] = {"mtime": mtime, "size": size, "steps": step_count}
+                    step_cache_dirty = True
 
+                cid_base_dir.setdefault(cid, d_root)
                 if cid not in conv_map:
                     conv_map[cid] = {
                         "conversationId": cid,
@@ -1602,15 +1858,29 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
                     }
                 else:
                     conv_map[cid]["stepCount"] = max(conv_map[cid].get("stepCount", 0), step_count)
-                # All timestamps are now epoch seconds — compare directly
-                conv_map[cid]["mtime"] = max(conv_map[cid].get("timestamp", 0), mtime)
+                conv_map[cid]["mtime"] = max(conv_map[cid].get("mtime", conv_map[cid].get("timestamp", 0)), mtime)
         except Exception:
             pass
 
-    # (c) Check legacy conversation_summaries.db if it has entries
-    if db_path.exists():
+    stale_dbs = [k for k in step_cache if k not in seen_db_keys]
+    if stale_dbs:
+        for k in stale_dbs:
+            step_cache.pop(k, None)
+        step_cache_dirty = True
+    if step_cache_dirty:
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=1) as conn:
+            scanner_common.ensure_private_dir(step_cache_path.parent)
+            scanner_common.atomic_write_json(step_cache_path, step_cache, mode=0o600, allow_nan=False)
+        except Exception:
+            pass
+
+    # (c) Check conversation_summaries.db across all data dirs (live WAL first)
+    for d_root in all_data_dirs:
+        sum_db_path = d_root / "conversation_summaries.db"
+        if not sum_db_path.exists():
+            continue
+        try:
+            with contextlib.closing(_open_summaries_readonly(sum_db_path)) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 cursor.execute("""
@@ -1622,18 +1892,38 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
                     c_id = sanitize_plain_text(row["conversation_id"], 100)
                     if not c_id:
                         continue
+                    cid_base_dir.setdefault(c_id, d_root)
                     row_keys = row.keys()
                     parent_cid = sanitize_plain_text(row["parent_conversation_id"] or "", 100) if "parent_conversation_id" in row_keys else ""
                     nesting = int(row["nesting_depth"] or 0) if "nesting_depth" in row_keys else 0
                     is_sub = bool(parent_cid or nesting > 0)
+                    row_ts = normalize_timestamp_seconds(row["last_modified_time"]) if "last_modified_time" in row_keys else 0.0
+
+                    # Decode workspace_uris cleanly (may be JSON list or file:// URI)
+                    raw_ws = row["workspace_uris"] or ""
+                    clean_ws_uri = ""
+                    if isinstance(raw_ws, str) and raw_ws.strip():
+                        ws_val = raw_ws.strip()
+                        if ws_val.startswith("["):
+                            try:
+                                parsed_uris = json.loads(ws_val)
+                                if isinstance(parsed_uris, list) and parsed_uris:
+                                    ws_val = str(parsed_uris[0])
+                            except Exception:
+                                pass
+                        if ws_val.startswith("file://"):
+                            from urllib.parse import unquote
+                            ws_val = unquote(ws_val[7:])
+                        clean_ws_uri = sanitize_plain_text(ws_val, 300)
 
                     if c_id not in conv_map:
                         conv_map[c_id] = {
                             "conversationId": c_id,
                             "firstPrompt": sanitize_plain_text(row["title"] or f"Session {c_id[:8]}", 150),
                             "lastPrompt": sanitize_plain_text(row["preview"] or "Session", 250),
-                            "workspace": sanitize_plain_text(row["workspace_uris"] or "", 300),
-                            "timestamp": 0,
+                            "workspace": clean_ws_uri,
+                            "timestamp": row_ts,
+                            "mtime": row_ts,
                             "stepCount": int(row["step_count"] or 0),
                             "agentName": sanitize_plain_text(row["agent_name"] or "Antigravity", 80),
                             "isSubagent": is_sub,
@@ -1644,6 +1934,11 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
                             conv_map[c_id]["firstPrompt"] = sanitize_plain_text(row["title"], 150)
                         if row["preview"]:
                             conv_map[c_id]["lastPrompt"] = sanitize_plain_text(row["preview"], 250)
+                        if clean_ws_uri and not conv_map[c_id].get("workspace"):
+                            conv_map[c_id]["workspace"] = clean_ws_uri
+                        if row_ts > 0:
+                            conv_map[c_id]["timestamp"] = max(conv_map[c_id].get("timestamp", 0), row_ts)
+                            conv_map[c_id]["mtime"] = max(conv_map[c_id].get("mtime", 0), row_ts)
                         if row["agent_name"]:
                             conv_map[c_id]["agentName"] = sanitize_plain_text(row["agent_name"], 80)
                         conv_map[c_id]["isSubagent"] = is_sub
@@ -1684,7 +1979,7 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
         is_active = cid in active_lock_ids
         is_working = False
         if is_active:
-            is_working = check_session_working(cid, base_dir)
+            is_working = (cid in acp_working_ids) or check_session_working(cid, cid_base_dir.get(cid, base_dir))
             if is_working:
                 any_session_working = True
 
@@ -1822,9 +2117,10 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
         "todaySessions": today_db_sessions or (1 if has_active_session else 0),
         "todaySteps": today_db_steps,
         "todayTotalTokens": today_total_tokens,
-        "todayTokenCost": round(extra_stats.get("todayTokenCost", 0.0), 2) or (round(estimate_antigravity_token_cost(clean_latest_model, int(today_total_tokens * 0.8), int(today_total_tokens * 0.2)), 2) if today_total_tokens > 0 else 0.0),
+        "todayTokenCost": round(float(extra_stats.get("todayTokenCost", 0.0)), 2),
         "todayTokensByModel": today_tokens_by_model_clean,
         "todayCacheReadTokens": extra_stats.get("todayCacheReadTokens", 0),
+        "todayCacheCreationTokens": 0,
         "todayInputTokens": extra_stats.get("todayInputTokens", 0),
         "todayOutputTokens": extra_stats.get("todayOutputTokens", 0),
         "todayCacheHitRate": extra_stats.get("todayCacheHitRate", 0.0),
@@ -1843,18 +2139,15 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "quotaUpdatedAt": quota_updated_at,
         "quotaUpdatedMs": quota_updated_ms,
-        "lastFullRefreshMs": quota_updated_ms,
+        "lastFullRefreshMs": quota_updated_ms or int(time.time() * 1000),
         "usageStatusText": active_status,
         "authHelpText": ""
     }
 
     # Save to short-lived cache for concurrent monitor deduplication
     try:
-        scan_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_cache = scan_cache_path.with_suffix(".tmp")
-        with open(tmp_cache, "w", encoding="utf-8") as f:
-            json.dump(result, f)
-        tmp_cache.replace(scan_cache_path)
+        scanner_common.ensure_private_dir(scan_cache_path.parent)
+        scanner_common.atomic_write_json(scan_cache_path, result, mode=0o600, allow_nan=False)
     except Exception:
         pass
 

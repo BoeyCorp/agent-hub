@@ -12,26 +12,26 @@ import datetime as dt
 import json
 import os
 import sys
-import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 # Import cost estimation helpers from existing scanners
 try:
-    from scripts import claude_scanner, antigravity_scanner, codex_scanner, pricing
+    from scripts import claude_scanner, antigravity_scanner, codex_scanner, pricing, scanner_common
 except ImportError:
-    import claude_scanner, antigravity_scanner, codex_scanner, pricing
+    import claude_scanner, antigravity_scanner, codex_scanner, pricing, scanner_common  # type: ignore[no-redef]
 
 
 # Increase when a scan change makes cached per-file results wrong
-SCAN_VERSION = 2
+SCAN_VERSION = 4
+MAX_RANGE_DAYS = 365
 
 
 def default_cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     p = Path(base) / "agent-hub"
-    p.mkdir(parents=True, exist_ok=True)
+    scanner_common.ensure_private_dir(p)
     return p
 
 
@@ -40,19 +40,14 @@ def default_cache_file() -> Path:
 
 
 def sanitize_str(val: Any, max_len: int = 120) -> str:
-    if val is None:
-        return ""
-    import re
-    text = str(val)
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:max_len]
+    return scanner_common.sanitize_plain_text(val, max_len=max_len)
 
 
 def get_rolling_date_list(num_days: int = 30, end_date: dt.date | None = None) -> list[str]:
     """Return sorted list of ISO date strings for the rolling window ending at end_date."""
+    clamped = max(1, min(MAX_RANGE_DAYS, int(num_days or 30)))
     end = end_date or dt.datetime.now().date()
-    return [(end - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(num_days - 1, -1, -1)]
+    return [(end - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(clamped - 1, -1, -1)]
 
 
 def get_calendar_month_date_list(year: int | None = None, month: int | None = None) -> list[str]:
@@ -61,26 +56,14 @@ def get_calendar_month_date_list(year: int | None = None, month: int | None = No
     y = year or today.year
     m = month or today.month
 
-    # First day of the month
     start = dt.date(y, m, 1)
-    # First day of next month
-    if m == 12:
-        next_month = dt.date(y + 1, 1, 1)
-    else:
-        next_month = dt.date(y, m + 1, 1)
-
+    next_month = dt.date(y + 1, 1, 1) if m == 12 else dt.date(y, m + 1, 1)
     days_in_month = (next_month - start).days
     return [(start + dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days_in_month)]
 
 
-def scan_claude_monthly(date_set: set[str], base_dir: Path | None = None, file_cache: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """Scan ~/.claude for 30-day activity with incremental transcript caching."""
-    base = base_dir or (Path.home() / ".claude")
-    history_file = base / "history.jsonl"
-    projects_dir = base / "projects"
-    f_cache = file_cache if file_cache is not None else {}
-
-    results: dict[str, dict[str, Any]] = defaultdict(lambda: {
+def _empty_day_bucket() -> dict[str, Any]:
+    return {
         "prompts": 0,
         "steps": 0,
         "tokens": 0,
@@ -90,75 +73,162 @@ def scan_claude_monthly(date_set: set[str], base_dir: Path | None = None, file_c
         "cacheReadTokens": 0,
         "cacheCreationTokens": 0,
         "models": Counter(),
-        "modelCosts": Counter()
-    })
+        "modelCosts": Counter(),
+    }
 
-    # 1. Parse history.jsonl
-    if history_file.exists():
-        try:
-            with open(history_file, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        entry = json.loads(line)
-                        ts = entry.get("timestamp")
-                        if ts:
-                            # Handle seconds or milliseconds epoch
-                            sec = ts / 1000.0 if ts > 10_000_000_000 else ts
-                            d = dt.datetime.fromtimestamp(sec).strftime("%Y-%m-%d")
-                            if d in date_set:
-                                results[d]["prompts"] += 1
-                    except Exception:
-                        continue
-        except Exception:
-            pass
 
-    # 2. Parse projects transcripts
+def _scan_history_prompts(
+    history_file: Path,
+    date_set: set[str],
+    file_cache: dict[str, Any],
+    dirty_ref: list[bool],
+) -> tuple[dict[str, int], set[str]]:
+    """Read daily prompt counts and covered session IDs from history.jsonl with (mtime, size) caching."""
+    if not history_file.exists():
+        return {}, set()
+    try:
+        st = history_file.stat()
+        mtime, size = st.st_mtime, st.st_size
+    except OSError:
+        return {}, set()
+
+    key = f"history::{history_file}"
+    cached = file_cache.get(key)
+    if (
+        cached
+        and cached.get("mtime") == mtime
+        and cached.get("size") == size
+        and isinstance(cached.get("byDate"), dict)
+        and isinstance(cached.get("sessionIds"), list)
+    ):
+        return (
+            {d: int(c) for d, c in cached["byDate"].items() if d in date_set},
+            {str(s) for s in cached["sessionIds"] if s},
+        )
+
+    counts: Counter[str] = Counter()
+    session_ids: set[str] = set()
+    try:
+        with open(history_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                raw_ts = entry.get("timestamp")
+                if raw_ts is None:
+                    raw_ts = entry.get("ts")
+                d = scanner_common.local_date_from_timestamp(raw_ts)
+                if d:
+                    counts[d] += 1
+                sid = entry.get("sessionId") or entry.get("session_id") or entry.get("conversationId")
+                if isinstance(sid, str) and sid.strip():
+                    session_ids.add(sid.strip())
+    except Exception:
+        return {}, set()
+
+    file_cache[key] = {
+        "mtime": mtime,
+        "size": size,
+        "byDate": dict(counts),
+        "sessionIds": sorted(session_ids),
+    }
+    dirty_ref[0] = True
+    return {d: c for d, c in counts.items() if d in date_set}, session_ids
+
+
+def _merge_daily_data(results: dict[str, dict[str, Any]], daily_data: dict[str, Any], date_set: set[str], include_prompts: bool = False) -> None:
+    for day, data in daily_data.items():
+        if day not in date_set:
+            continue
+        r = results[day]
+        if include_prompts:
+            r["prompts"] += int(data.get("prompts", 0))
+        r["steps"] += int(data.get("steps", 0))
+        r["tokens"] += int(data.get("tokens", 0))
+        r["cost"] += float(data.get("cost", 0.0))
+        r["inputTokens"] += int(data.get("inputTokens", 0))
+        r["outputTokens"] += int(data.get("outputTokens", 0))
+        r["cacheReadTokens"] += int(data.get("cacheReadTokens", 0))
+        r["cacheCreationTokens"] += int(data.get("cacheCreationTokens", 0))
+        for m_name, m_tok in (data.get("models") or {}).items():
+            r["models"][m_name] += int(m_tok)
+        for m_name, m_cost in (data.get("modelCosts") or {}).items():
+            r["modelCosts"][m_name] += float(m_cost)
+
+
+def _serialize_daily(file_daily: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    cached_daily: dict[str, dict[str, Any]] = {}
+    for day, d_stat in file_daily.items():
+        cached_daily[day] = {
+            "prompts": int(d_stat.get("prompts", 0)),
+            "steps": int(d_stat["steps"]),
+            "tokens": int(d_stat["tokens"]),
+            "cost": float(d_stat["cost"]),
+            "inputTokens": int(d_stat["inputTokens"]),
+            "outputTokens": int(d_stat["outputTokens"]),
+            "cacheReadTokens": int(d_stat["cacheReadTokens"]),
+            "cacheCreationTokens": int(d_stat["cacheCreationTokens"]),
+            "models": dict(d_stat["models"]),
+            "modelCosts": {k: float(v) for k, v in d_stat["modelCosts"].items()},
+        }
+    return cached_daily
+
+
+def scan_claude_monthly(
+    date_set: set[str],
+    base_dir: Path | None = None,
+    file_cache: dict[str, Any] | None = None,
+    seen_keys: set[str] | None = None,
+    dirty_ref: list[bool] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Scan ~/.claude for monthly activity with incremental transcript caching."""
+    base = base_dir or (Path.home() / ".claude")
+    history_file = base / "history.jsonl"
+    projects_dir = base / "projects"
+    f_cache = file_cache if file_cache is not None else {}
+    dirty = dirty_ref if dirty_ref is not None else [False]
+
+    results: dict[str, dict[str, Any]] = defaultdict(_empty_day_bucket)
+
+    # 1. Parse history.jsonl (cached by mtime/size)
+    if seen_keys is not None and history_file.exists():
+        seen_keys.add(f"history::{history_file}")
+    hist_counts, hist_sids = _scan_history_prompts(history_file, date_set, f_cache, dirty)
+    has_history = history_file.exists()
+    for d, cnt in hist_counts.items():
+        results[d]["prompts"] += cnt
+
+    # 2. Parse projects transcripts (including subagent transcripts)
     if projects_dir.exists():
-        for p in projects_dir.glob("*/*.jsonl"):
+        default_model = claude_scanner.read_configured_model(base) or "Claude (Default)"
+        main_candidates = [(p, False) for p in projects_dir.glob("*/*.jsonl")]
+        sub_candidates = [(p, True) for p in projects_dir.glob("*/*/subagents/*.jsonl")]
+        for p, is_sub_file in main_candidates + sub_candidates:
             try:
                 st = p.stat()
-                mtime = st.st_mtime
-                size = st.st_size
-            except Exception:
+                mtime, size = st.st_mtime, st.st_size
+            except OSError:
                 continue
 
             file_key = str(p)
+            if seen_keys is not None:
+                seen_keys.add(file_key)
             cached = f_cache.get(file_key)
+            # Count transcript prompts only for non-subagent sessions absent from history.jsonl (e.g. T3 Code / SDK)
+            include_file_prompts = (not is_sub_file) and (p.stem not in hist_sids) and (not (has_history and not hist_sids))
 
             if cached and cached.get("mtime") == mtime and cached.get("size") == size and "daily" in cached:
-                daily_data = cached["daily"]
-                for day, data in daily_data.items():
-                    if day in date_set:
-                        r = results[day]
-                        r["steps"] += data.get("steps", 0)
-                        r["tokens"] += data.get("tokens", 0)
-                        r["cost"] += data.get("cost", 0.0)
-                        r["inputTokens"] += data.get("inputTokens", 0)
-                        r["outputTokens"] += data.get("outputTokens", 0)
-                        r["cacheReadTokens"] += data.get("cacheReadTokens", 0)
-                        r["cacheCreationTokens"] += data.get("cacheCreationTokens", 0)
-                        for m_name, m_tok in data.get("models", {}).items():
-                            r["models"][m_name] += m_tok
-                        for m_name, m_cost in data.get("modelCosts", {}).items():
-                            r["modelCosts"][m_name] += m_cost
+                _merge_daily_data(results, cached["daily"], date_set, include_prompts=include_file_prompts)
                 continue
 
-            # Need to parse this file
-            file_daily: dict[str, dict[str, Any]] = defaultdict(lambda: {
-                "steps": 0,
-                "tokens": 0,
-                "cost": 0.0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheCreationTokens": 0,
-                "models": Counter(),
-                "modelCosts": Counter()
-            })
+            file_daily: dict[str, dict[str, Any]] = defaultdict(_empty_day_bucket)
+            file_model = default_model
+            msg_usage: dict[str, tuple[str, str, int, int, int, int]] = {}
+            unkeyed_steps: list[tuple[str, str, int, int, int, int]] = []
 
-            file_model = "Claude (Default)"
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     for line in f:
@@ -170,78 +240,66 @@ def scan_claude_monthly(date_set: set[str], base_dir: Path | None = None, file_c
                             continue
 
                         etype = entry.get("type")
-                        msg = entry.get("message") or {}
-                        ca = entry.get("timestamp") or ""
-                        if not ca:
+                        msg = entry.get("message")
+                        if not isinstance(msg, dict):
                             continue
 
-                        # Extract ISO date from timestamp string or number
-                        if isinstance(ca, (int, float)):
-                            sec = ca / 1000.0 if ca > 10_000_000_000 else ca
-                            day = dt.datetime.fromtimestamp(sec).strftime("%Y-%m-%d")
+                        day = scanner_common.local_date_from_timestamp(entry.get("timestamp"))
+                        if not day:
+                            continue
+
+                        if etype == "user":
+                            if not is_sub_file and not entry.get("isMeta") and not entry.get("isSidechain"):
+                                if claude_scanner._extract_claude_user_prompt_text(msg.get("content")):
+                                    file_daily[day]["prompts"] += 1
+                            continue
+
+                        if etype != "assistant":
+                            continue
+
+                        m = msg.get("model")
+                        if m and isinstance(m, str):
+                            clean_m = sanitize_str(m, 80)
+                            if clean_m and clean_m != "<synthetic>":
+                                file_model = clean_m
+                            turn_model = clean_m or file_model
                         else:
-                            day = str(ca)[:10]
+                            turn_model = file_model
 
-                        if etype == "assistant" and isinstance(msg, dict):
-                            file_daily[day]["steps"] += 1
-                            m = msg.get("model")
-                            if m and isinstance(m, str):
-                                file_model = sanitize_str(m, 80)
+                        usage = msg.get("usage")
+                        u_in = scanner_common.safe_int(usage.get("input_tokens"), 0) if isinstance(usage, dict) else 0
+                        u_out = scanner_common.safe_int(usage.get("output_tokens"), 0) if isinstance(usage, dict) else 0
+                        u_create = scanner_common.safe_int(usage.get("cache_creation_input_tokens"), 0) if isinstance(usage, dict) else 0
+                        u_read = scanner_common.safe_int(usage.get("cache_read_input_tokens"), 0) if isinstance(usage, dict) else 0
 
-                            usage = msg.get("usage") or {}
-                            if isinstance(usage, dict):
-                                u_in = int(usage.get("input_tokens") or 0)
-                                u_out = int(usage.get("output_tokens") or 0)
-                                u_create = int(usage.get("cache_creation_input_tokens") or 0)
-                                u_read = int(usage.get("cache_read_input_tokens") or 0)
-                                tot = u_in + u_out + u_create + u_read
-
-                                d_stat = file_daily[day]
-                                d_stat["inputTokens"] += u_in
-                                d_stat["outputTokens"] += u_out
-                                d_stat["cacheCreationTokens"] += u_create
-                                d_stat["cacheReadTokens"] += u_read
-                                d_stat["tokens"] += tot
-                                d_stat["models"][file_model] += tot
-                                c = claude_scanner.estimate_claude_token_cost(file_model, u_in, u_out, u_read, u_create)
-                                d_stat["cost"] += c
-                                d_stat["modelCosts"][file_model] += c
-            except Exception:
+                        msg_id = msg.get("id")
+                        if isinstance(msg_id, str) and msg_id:
+                            # Keep final chunk per streaming assistant message ID
+                            msg_usage[msg_id] = (day, turn_model, u_in, u_out, u_create, u_read)
+                        else:
+                            unkeyed_steps.append((day, turn_model, u_in, u_out, u_create, u_read))
+            except OSError:
                 continue
 
-            # Update cache entry
-            cached_daily: dict[str, dict[str, Any]] = {}
-            for day, d_stat in file_daily.items():
-                cached_daily[day] = {
-                    "steps": d_stat["steps"],
-                    "tokens": d_stat["tokens"],
-                    "cost": round(d_stat["cost"], 4),
-                    "inputTokens": d_stat["inputTokens"],
-                    "outputTokens": d_stat["outputTokens"],
-                    "cacheReadTokens": d_stat["cacheReadTokens"],
-                    "cacheCreationTokens": d_stat["cacheCreationTokens"],
-                    "models": dict(d_stat["models"]),
-                    "modelCosts": {k: round(v, 6) for k, v in d_stat["modelCosts"].items()}
-                }
-                if day in date_set:
-                    r = results[day]
-                    r["steps"] += d_stat["steps"]
-                    r["tokens"] += d_stat["tokens"]
-                    r["cost"] += d_stat["cost"]
-                    r["inputTokens"] += d_stat["inputTokens"]
-                    r["outputTokens"] += d_stat["outputTokens"]
-                    r["cacheReadTokens"] += d_stat["cacheReadTokens"]
-                    r["cacheCreationTokens"] += d_stat["cacheCreationTokens"]
-                    for m_name, m_tok in d_stat["models"].items():
-                        r["models"][m_name] += m_tok
-                    for m_name, m_cost in d_stat["modelCosts"].items():
-                        r["modelCosts"][m_name] += m_cost
+            for day, turn_model, u_in, u_out, u_create, u_read in list(msg_usage.values()) + unkeyed_steps:
+                tot = u_in + u_out + u_create + u_read
+                d_stat = file_daily[day]
+                d_stat["steps"] += 1
+                d_stat["inputTokens"] += u_in
+                d_stat["outputTokens"] += u_out
+                d_stat["cacheCreationTokens"] += u_create
+                d_stat["cacheReadTokens"] += u_read
+                d_stat["tokens"] += tot
+                if tot > 0:
+                    d_stat["models"][turn_model] += tot
+                    c = claude_scanner.estimate_claude_token_cost(turn_model, u_in, u_out, u_read, u_create)
+                    d_stat["cost"] += c
+                    d_stat["modelCosts"][turn_model] += c
 
-            f_cache[file_key] = {
-                "mtime": mtime,
-                "size": size,
-                "daily": cached_daily
-            }
+            cached_daily = _serialize_daily(file_daily)
+            _merge_daily_data(results, cached_daily, date_set, include_prompts=include_file_prompts)
+            f_cache[file_key] = {"mtime": mtime, "size": size, "daily": cached_daily}
+            dirty[0] = True
 
     return results
 
@@ -264,89 +322,75 @@ def first_antigravity_model(path: Path) -> str:
     return ""
 
 
-def scan_antigravity_monthly(date_set: set[str], base_dir: Path | None = None, file_cache: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """Scan ~/.gemini/antigravity-cli for 30-day activity with incremental transcript caching."""
+def scan_antigravity_monthly(
+    date_set: set[str],
+    base_dir: Path | None = None,
+    file_cache: dict[str, Any] | None = None,
+    seen_keys: set[str] | None = None,
+    dirty_ref: list[bool] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Scan ~/.gemini/antigravity-cli (+ T3 Code ACP dirs when default) for monthly activity."""
     base = base_dir or (Path.home() / ".gemini" / "antigravity-cli")
-    history_file = base / "history.jsonl"
-    brain_dir = base / "brain"
+    data_dirs: list[Path] = [base]
+    if base_dir is None:
+        extra_acp_dirs, _ = antigravity_scanner.discover_acp_data_dirs()
+        seen_d = {str(base.resolve())} if base.exists() else set()
+        for ed in extra_acp_dirs:
+            if str(ed) not in seen_d:
+                seen_d.add(str(ed))
+                data_dirs.append(ed)
+
     f_cache = file_cache if file_cache is not None else {}
+    dirty = dirty_ref if dirty_ref is not None else [False]
 
-    results: dict[str, dict[str, Any]] = defaultdict(lambda: {
-        "prompts": 0,
-        "steps": 0,
-        "tokens": 0,
-        "cost": 0.0,
-        "inputTokens": 0,
-        "outputTokens": 0,
-        "cacheReadTokens": 0,
-        "cacheCreationTokens": 0,
-        "models": Counter(),
-        "modelCosts": Counter()
-    })
+    results: dict[str, dict[str, Any]] = defaultdict(_empty_day_bucket)
+    hist_sids: set[str] = set()
 
-    # 1. Parse history.jsonl
-    if history_file.exists():
-        try:
-            with open(history_file, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        entry = json.loads(line)
-                        ts = entry.get("timestamp")
-                        if ts:
-                            sec = ts / 1000.0 if ts > 10_000_000_000 else ts
-                            d = dt.datetime.fromtimestamp(sec).strftime("%Y-%m-%d")
-                            if d in date_set:
-                                results[d]["prompts"] += 1
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+    for d_root in data_dirs:
+        history_file = d_root / "history.jsonl"
+        if history_file.exists():
+            if seen_keys is not None:
+                seen_keys.add(f"history::{history_file}")
+            h_counts, h_ids = _scan_history_prompts(history_file, date_set, f_cache, dirty)
+            for d, cnt in h_counts.items():
+                results[d]["prompts"] += cnt
+            hist_sids.update(h_ids)
 
-    # 2. Parse brain transcripts
-    if brain_dir.exists():
+    configured_model = antigravity_scanner.read_configured_model(base)
+    seen_conv_ids: set[str] = set()
+
+    for d_root in data_dirs:
+        brain_dir = d_root / "brain"
+        if not brain_dir.exists():
+            continue
+        has_dir_history = (d_root / "history.jsonl").exists()
         # transcript_full.jsonl repeats every step of transcript.jsonl; read only one of them
         for p in brain_dir.glob("*/.system_generated/logs/transcript.jsonl"):
+            conv_id = sanitize_str(p.parent.parent.parent.name, 100)
+            if conv_id in seen_conv_ids:
+                continue
+            seen_conv_ids.add(conv_id)
             try:
                 st = p.stat()
-                mtime = st.st_mtime
-                size = st.st_size
-            except Exception:
+                mtime, size = st.st_mtime, st.st_size
+            except OSError:
                 continue
 
             file_key = str(p)
+            if seen_keys is not None:
+                seen_keys.add(file_key)
             cached = f_cache.get(file_key)
+            include_file_prompts = (conv_id not in hist_sids) and (not (has_dir_history and not hist_sids))
 
             if cached and cached.get("mtime") == mtime and cached.get("size") == size and "daily" in cached:
-                daily_data = cached["daily"]
-                for day, data in daily_data.items():
-                    if day in date_set:
-                        r = results[day]
-                        r["steps"] += data.get("steps", 0)
-                        r["tokens"] += data.get("tokens", 0)
-                        r["cost"] += data.get("cost", 0.0)
-                        r["inputTokens"] += data.get("inputTokens", 0)
-                        r["outputTokens"] += data.get("outputTokens", 0)
-                        r["cacheReadTokens"] += data.get("cacheReadTokens", 0)
-                        for m_name, m_tok in data.get("models", {}).items():
-                            r["models"][m_name] += m_tok
-                        for m_name, m_cost in data.get("modelCosts", {}).items():
-                            r["modelCosts"][m_name] += m_cost
+                _merge_daily_data(results, cached["daily"], date_set, include_prompts=include_file_prompts)
                 continue
 
-            file_daily: dict[str, dict[str, Any]] = defaultdict(lambda: {
-                "steps": 0,
-                "tokens": 0,
-                "cost": 0.0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "cacheReadTokens": 0,
-                "models": Counter(),
-                "modelCosts": Counter()
-            })
+            file_daily: dict[str, dict[str, Any]] = defaultdict(_empty_day_bucket)
+            # Single-pass parse: buffer steps before the first Model Selection so they adopt it
+            current_model: str | None = None
+            pre_selection_steps: list[tuple[str, int, int, int]] = []
 
-            file_model = first_antigravity_model(p) or antigravity_scanner.read_configured_model(base)
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     for line in f:
@@ -357,162 +401,179 @@ def scan_antigravity_monthly(date_set: set[str], base_dir: Path | None = None, f
                         except Exception:
                             continue
 
-                        ca = entry.get("created_at") or ""
-                        day = str(ca)[:10] if ca else ""
+                        day = scanner_common.local_date_from_timestamp(entry.get("created_at"))
                         if not day:
                             continue
 
-                        stype = entry.get("type")
-                        if stype == "PLANNER_RESPONSE":
+                        etype = entry.get("type")
+                        if etype == "PLANNER_RESPONSE":
                             file_daily[day]["steps"] += 1
-
-                        # Token usage
-                        u_in = int(entry.get("input_tokens") or 0)
-                        u_out = int(entry.get("output_tokens") or 0)
-                        u_read = int(entry.get("cache_read_tokens") or 0)
-                        tot = u_in + u_out + u_read
+                        elif etype == "USER_INPUT":
+                            file_daily[day]["prompts"] += 1
 
                         m = antigravity_scanner.model_from_step_content(entry.get("content"))
                         if m:
-                            file_model = m
+                            if current_model is None and pre_selection_steps:
+                                for p_day, p_in, p_out, p_read in pre_selection_steps:
+                                    p_tot = p_in + p_out + p_read
+                                    d_stat = file_daily[p_day]
+                                    d_stat["inputTokens"] += p_in
+                                    d_stat["outputTokens"] += p_out
+                                    d_stat["cacheReadTokens"] += p_read
+                                    d_stat["tokens"] += p_tot
+                                    d_stat["models"][m] += p_tot
+                                    c = antigravity_scanner.estimate_antigravity_token_cost(m, p_in, p_out, p_read)
+                                    d_stat["cost"] += c
+                                    d_stat["modelCosts"][m] += c
+                                pre_selection_steps.clear()
+                            current_model = m
 
+                        u_in = scanner_common.safe_int(entry.get("input_tokens"), 0)
+                        u_out = scanner_common.safe_int(entry.get("output_tokens"), 0)
+                        u_read = scanner_common.safe_int(entry.get("cache_read_tokens"), 0)
+                        tot = u_in + u_out + u_read
                         if tot > 0:
-                            d_stat = file_daily[day]
-                            d_stat["inputTokens"] += u_in
-                            d_stat["outputTokens"] += u_out
-                            d_stat["cacheReadTokens"] += u_read
-                            d_stat["tokens"] += tot
-                            d_stat["models"][file_model] += tot
-                            c = antigravity_scanner.estimate_antigravity_token_cost(file_model, u_in, u_out, u_read)
-                            d_stat["cost"] += c
-                            d_stat["modelCosts"][file_model] += c
-            except Exception:
+                            if current_model is None:
+                                pre_selection_steps.append((day, u_in, u_out, u_read))
+                            else:
+                                d_stat = file_daily[day]
+                                d_stat["inputTokens"] += u_in
+                                d_stat["outputTokens"] += u_out
+                                d_stat["cacheReadTokens"] += u_read
+                                d_stat["tokens"] += tot
+                                d_stat["models"][current_model] += tot
+                                c = antigravity_scanner.estimate_antigravity_token_cost(current_model, u_in, u_out, u_read)
+                                d_stat["cost"] += c
+                                d_stat["modelCosts"][current_model] += c
+            except OSError:
                 continue
 
-            # Update cache entry
-            cached_daily: dict[str, dict[str, Any]] = {}
-            for day, d_stat in file_daily.items():
-                cached_daily[day] = {
-                    "steps": d_stat["steps"],
-                    "tokens": d_stat["tokens"],
-                    "cost": round(d_stat["cost"], 4),
-                    "inputTokens": d_stat["inputTokens"],
-                    "outputTokens": d_stat["outputTokens"],
-                    "cacheReadTokens": d_stat["cacheReadTokens"],
-                    "models": dict(d_stat["models"]),
-                    "modelCosts": {k: round(v, 6) for k, v in d_stat["modelCosts"].items()}
-                }
-                if day in date_set:
-                    r = results[day]
-                    r["steps"] += d_stat["steps"]
-                    r["tokens"] += d_stat["tokens"]
-                    r["cost"] += d_stat["cost"]
-                    r["inputTokens"] += d_stat["inputTokens"]
-                    r["outputTokens"] += d_stat["outputTokens"]
-                    r["cacheReadTokens"] += d_stat["cacheReadTokens"]
-                    for m_name, m_tok in d_stat["models"].items():
-                        r["models"][m_name] += m_tok
-                    for m_name, m_cost in d_stat["modelCosts"].items():
-                        r["modelCosts"][m_name] += m_cost
+            if pre_selection_steps:
+                fallback_model = current_model or configured_model
+                for p_day, p_in, p_out, p_read in pre_selection_steps:
+                    p_tot = p_in + p_out + p_read
+                    d_stat = file_daily[p_day]
+                    d_stat["inputTokens"] += p_in
+                    d_stat["outputTokens"] += p_out
+                    d_stat["cacheReadTokens"] += p_read
+                    d_stat["tokens"] += p_tot
+                    d_stat["models"][fallback_model] += p_tot
+                    c = antigravity_scanner.estimate_antigravity_token_cost(fallback_model, p_in, p_out, p_read)
+                    d_stat["cost"] += c
+                    d_stat["modelCosts"][fallback_model] += c
 
-            f_cache[file_key] = {
-                "mtime": mtime,
-                "size": size,
-                "daily": cached_daily
-            }
+            cached_daily = _serialize_daily(file_daily)
+            _merge_daily_data(results, cached_daily, date_set, include_prompts=include_file_prompts)
+            f_cache[file_key] = {"mtime": mtime, "size": size, "daily": cached_daily}
+            dirty[0] = True
 
     return results
 
 
-def scan_codex_monthly(date_set: set[str], base_dir: Path | None = None, file_cache: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """Scan ~/.codex for 30-day activity with incremental session caching."""
+def scan_codex_monthly(
+    date_set: set[str],
+    base_dir: Path | None = None,
+    file_cache: dict[str, Any] | None = None,
+    seen_keys: set[str] | None = None,
+    dirty_ref: list[bool] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Scan ~/.codex for monthly activity with incremental session caching."""
     base = base_dir or (Path.home() / ".codex")
     sessions_root = base / "sessions"
     history_file = base / "history.jsonl"
     f_cache = file_cache if file_cache is not None else {}
+    dirty = dirty_ref if dirty_ref is not None else [False]
 
-    results: dict[str, dict[str, Any]] = defaultdict(lambda: {
-        "prompts": 0,
-        "steps": 0,
-        "tokens": 0,
-        "cost": 0.0,
-        "inputTokens": 0,
-        "outputTokens": 0,
-        "cacheReadTokens": 0,
-        "cacheCreationTokens": 0,
-        "models": Counter(),
-        "modelCosts": Counter()
-    })
+    results: dict[str, dict[str, Any]] = defaultdict(_empty_day_bucket)
 
-    # 1. Parse history.jsonl
-    if history_file.exists():
-        try:
-            with open(history_file, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        entry = json.loads(line)
-                        ts = entry.get("timestamp")
-                        if ts:
-                            sec = ts / 1000.0 if ts > 10_000_000_000 else ts
-                            d = dt.datetime.fromtimestamp(sec).strftime("%Y-%m-%d")
-                            if d in date_set:
-                                results[d]["prompts"] += 1
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+    # 1. Authoritative prompt counts from history.jsonl per session_id (avoids 2x double-counting
+    #    while still counting rollout prompts for sessions not in history.jsonl, e.g. T3 Code app-server)
+    has_history = history_file.exists()
+    hist_sids: set[str] = set()
+    if has_history:
+        if seen_keys is not None:
+            seen_keys.add(f"history::{history_file}")
+        h_counts, hist_sids = _scan_history_prompts(history_file, date_set, f_cache, dirty)
+        for d, cnt in h_counts.items():
+            results[d]["prompts"] += cnt
 
-    # 2. Parse sessions
+    # 2. Parse sessions (deduplicating by session ID)
     if sessions_root.exists():
-        for p in sessions_root.rglob("*.jsonl"):
+        seen_session_ids: set[str] = set()
+        for p in sorted(sessions_root.rglob("*.jsonl")):
             try:
                 st = p.stat()
-                mtime = st.st_mtime
-                size = st.st_size
-            except Exception:
+                mtime, size = st.st_mtime, st.st_size
+            except OSError:
                 continue
 
             file_key = str(p)
+            if seen_keys is not None:
+                seen_keys.add(file_key)
             cached = f_cache.get(file_key)
 
             if cached and cached.get("mtime") == mtime and cached.get("size") == size and "daily" in cached:
-                daily_data = cached["daily"]
-                for day, data in daily_data.items():
-                    if day in date_set:
-                        r = results[day]
-                        r["prompts"] += data.get("prompts", 0)
-                        r["steps"] += data.get("steps", 0)
-                        r["tokens"] += data.get("tokens", 0)
-                        r["cost"] += data.get("cost", 0.0)
-                        r["inputTokens"] += data.get("inputTokens", 0)
-                        r["outputTokens"] += data.get("outputTokens", 0)
-                        r["cacheReadTokens"] += data.get("cacheReadTokens", 0)
-                        r["cacheCreationTokens"] += data.get("cacheCreationTokens", 0)
-                        for m_name, m_tok in data.get("models", {}).items():
-                            r["models"][m_name] += m_tok
-                        for m_name, m_cost in data.get("modelCosts", {}).items():
-                            r["modelCosts"][m_name] += m_cost
+                cached_sid = cached.get("sessionId")
+                if cached_sid:
+                    if cached_sid in seen_session_ids:
+                        continue
+                    seen_session_ids.add(cached_sid)
+                include_p = (bool(cached_sid) and cached_sid not in hist_sids) or (not cached_sid and not has_history)
+                _merge_daily_data(results, cached["daily"], date_set, include_prompts=include_p)
                 continue
 
-            file_daily: dict[str, dict[str, Any]] = defaultdict(lambda: {
-                "prompts": 0,
-                "steps": 0,
-                "tokens": 0,
-                "cost": 0.0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheCreationTokens": 0,
-                "models": Counter(),
-                "modelCosts": Counter()
-            })
-
-            file_date = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+            file_daily: dict[str, dict[str, Any]] = defaultdict(_empty_day_bucket)
+            fallback_date = scanner_common.local_date_from_timestamp(mtime)
             file_model = "GPT-6 Luna"
+            file_sid = ""
+            prev_total_tuple: tuple[int, int, int, int] | None = None
+
+            def _record_usage(day_key: str, info_obj: dict[str, Any]) -> None:
+                nonlocal prev_total_tuple
+                total_u = info_obj.get("total_token_usage")
+                last_u = info_obj.get("last_token_usage")
+                if isinstance(total_u, dict) and total_u:
+                    t_cread = scanner_common.safe_int(total_u.get("cached_input_tokens"), 0)
+                    t_cwrite = scanner_common.safe_int(total_u.get("cache_write_input_tokens"), 0)
+                    t_in_raw = scanner_common.safe_int(total_u.get("input_tokens"), 0)
+                    t_out = scanner_common.safe_int(total_u.get("output_tokens"), 0)
+                    cur_tuple = (t_in_raw, t_out, t_cread, t_cwrite)
+                    if prev_total_tuple is not None:
+                        if cur_tuple == prev_total_tuple:
+                            return
+                        d_in_raw = max(0, cur_tuple[0] - prev_total_tuple[0])
+                        d_out = max(0, cur_tuple[1] - prev_total_tuple[1])
+                        d_cread = max(0, cur_tuple[2] - prev_total_tuple[2])
+                        d_cwrite = max(0, cur_tuple[3] - prev_total_tuple[3])
+                    else:
+                        d_in_raw, d_out, d_cread, d_cwrite = cur_tuple
+                    prev_total_tuple = cur_tuple
+                    inp = max(0, d_in_raw - d_cread - d_cwrite)
+                    cread, cwrite, out = d_cread, d_cwrite, d_out
+                elif isinstance(last_u, dict) and last_u:
+                    cread = scanner_common.safe_int(last_u.get("cached_input_tokens"), 0)
+                    cwrite = scanner_common.safe_int(last_u.get("cache_write_input_tokens"), 0)
+                    inp = max(0, scanner_common.safe_int(last_u.get("input_tokens"), 0) - cread - cwrite)
+                    out = scanner_common.safe_int(last_u.get("output_tokens"), 0)
+                else:
+                    return
+
+                tot = cread + cwrite + inp + out
+                if tot <= 0:
+                    return
+                d_stat = file_daily[day_key]
+                d_stat["inputTokens"] += inp
+                d_stat["outputTokens"] += out
+                d_stat["cacheReadTokens"] += cread
+                d_stat["cacheCreationTokens"] += cwrite
+                d_stat["tokens"] += tot
+                d_stat["models"][file_model] += tot
+                c = codex_scanner.estimate_codex_token_cost(file_model, inp, out, cread, cwrite)
+                d_stat["cost"] += c
+                d_stat["modelCosts"][file_model] += c
 
             try:
+                has_task_started = False
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     for line in f:
                         if not line.strip():
@@ -523,75 +584,74 @@ def scan_codex_monthly(date_set: set[str], base_dir: Path | None = None, file_ca
                             continue
 
                         etype = entry.get("type")
-                        payload = entry.get("payload") or {}
+                        payload = entry.get("payload")
+                        if not isinstance(payload, dict):
+                            payload = {}
+                        ev_date = (
+                            scanner_common.local_date_from_timestamp(entry.get("timestamp"))
+                            or scanner_common.local_date_from_timestamp(payload.get("timestamp"))
+                            or fallback_date
+                        )
+                        if not ev_date:
+                            continue
 
-                        if etype == "turn_context":
+                        if etype == "session_meta":
+                            sid = payload.get("id")
+                            if isinstance(sid, str) and sid:
+                                file_sid = sid
+                            bi = payload.get("base_instructions")
+                            if isinstance(bi, dict):
+                                prov = bi.get("provenance")
+                                if isinstance(prov, dict) and prov.get("model"):
+                                    file_model = codex_scanner.clean_model_display_name(prov["model"])
+                        elif etype == "turn_context":
                             m = payload.get("model") or payload.get("model_slug")
                             if m:
                                 file_model = codex_scanner.clean_model_display_name(m)
                         elif etype == "event_msg":
                             mtype = payload.get("type")
-                            if mtype in ("user_message", "user_input"):
-                                file_daily[file_date]["prompts"] += 1
+                            if mtype == "task_started":
+                                if not has_task_started and any(v["prompts"] > 0 for v in file_daily.values()):
+                                    has_task_started = True
+                                else:
+                                    has_task_started = True
+                                    file_daily[ev_date]["prompts"] += 1
+                            elif mtype in ("user_message", "user_input"):
+                                if not has_task_started:
+                                    file_daily[ev_date]["prompts"] += 1
                             elif mtype in ("assistant_message", "agent_message", "turn_completed"):
-                                file_daily[file_date]["steps"] += 1
+                                file_daily[ev_date]["steps"] += 1
+                            elif mtype == "item_completed":
+                                item_obj = payload.get("item")
+                                if isinstance(item_obj, dict) and item_obj.get("type") == "AgentMessage":
+                                    file_daily[ev_date]["steps"] += 1
                             elif mtype == "token_count":
-                                info = payload.get("info") or {}
-                                usage = info.get("last_token_usage") or {}
-                                cread = int(usage.get("cached_input_tokens") or 0)
-                                cwrite = int(usage.get("cache_write_input_tokens") or 0)
-                                inp = max(0, int(usage.get("input_tokens") or 0) - cread - cwrite)
-                                out = int(usage.get("output_tokens") or 0)
-                                tot = cread + cwrite + inp + out
-
-                                d_stat = file_daily[file_date]
-                                d_stat["inputTokens"] += inp
-                                d_stat["outputTokens"] += out
-                                d_stat["cacheReadTokens"] += cread
-                                d_stat["cacheCreationTokens"] += cwrite
-                                d_stat["tokens"] += tot
-                                d_stat["models"][file_model] += tot
-                                c = codex_scanner.estimate_codex_token_cost(file_model, inp, out, cread, cwrite)
-                                d_stat["cost"] += c
-                                d_stat["modelCosts"][file_model] += c
-            except Exception:
+                                info_obj = payload.get("info")
+                                if isinstance(info_obj, dict):
+                                    _record_usage(ev_date, info_obj)
+                        elif etype == "response_item":
+                            if payload.get("type") == "token_count":
+                                info_obj = payload.get("info")
+                                if isinstance(info_obj, dict):
+                                    _record_usage(ev_date, info_obj)
+            except OSError:
                 continue
 
-            # Update cache entry
-            cached_daily: dict[str, dict[str, Any]] = {}
-            for day, d_stat in file_daily.items():
-                cached_daily[day] = {
-                    "prompts": d_stat["prompts"],
-                    "steps": d_stat["steps"],
-                    "tokens": d_stat["tokens"],
-                    "cost": round(d_stat["cost"], 4),
-                    "inputTokens": d_stat["inputTokens"],
-                    "outputTokens": d_stat["outputTokens"],
-                    "cacheReadTokens": d_stat["cacheReadTokens"],
-                    "cacheCreationTokens": d_stat["cacheCreationTokens"],
-                    "models": dict(d_stat["models"]),
-                    "modelCosts": {k: round(v, 6) for k, v in d_stat["modelCosts"].items()}
-                }
-                if day in date_set:
-                    r = results[day]
-                    r["prompts"] += d_stat["prompts"]
-                    r["steps"] += d_stat["steps"]
-                    r["tokens"] += d_stat["tokens"]
-                    r["cost"] += d_stat["cost"]
-                    r["inputTokens"] += d_stat["inputTokens"]
-                    r["outputTokens"] += d_stat["outputTokens"]
-                    r["cacheReadTokens"] += d_stat["cacheReadTokens"]
-                    r["cacheCreationTokens"] += d_stat["cacheCreationTokens"]
-                    for m_name, m_tok in d_stat["models"].items():
-                        r["models"][m_name] += m_tok
-                    for m_name, m_cost in d_stat["modelCosts"].items():
-                        r["modelCosts"][m_name] += m_cost
+            if file_sid:
+                if file_sid in seen_session_ids:
+                    continue
+                seen_session_ids.add(file_sid)
 
+            cached_daily = _serialize_daily(file_daily)
+            include_p = (bool(file_sid) and file_sid not in hist_sids) or (not file_sid and not has_history)
+            _merge_daily_data(results, cached_daily, date_set, include_prompts=include_p)
             f_cache[file_key] = {
                 "mtime": mtime,
                 "size": size,
-                "daily": cached_daily
+                "sessionId": file_sid,
+                "daily": cached_daily,
             }
+            dirty[0] = True
 
     return results
 
@@ -605,59 +665,77 @@ def aggregate_monthly(
     antigravity_base_dir: Path | None = None,
     codex_base_dir: Path | None = None,
     cache_path: Path | None = None,
-    force: bool = False
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Execute complete 30-day cross-agent telemetry aggregation."""
+    """Execute complete cross-agent monthly telemetry aggregation."""
     c_path = cache_path or default_cache_file()
     file_cache: dict[str, Any] = {}
-    # Cached per-file results are only valid for the scan logic and prices they were computed with
-    prices_version = f"{SCAN_VERSION}:{pricing.version()}"
+    price_info = pricing.info()
+    prices_version = f"{SCAN_VERSION}:{price_info['version']}"
 
     if not force and c_path.exists():
         try:
             with open(c_path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-                if isinstance(loaded, dict) and "files" in loaded and loaded.get("pricesVersion") == prices_version:
-                    file_cache = loaded["files"]
+            if isinstance(loaded, dict) and isinstance(loaded.get("files"), dict) and loaded.get("pricesVersion") == prices_version:
+                file_cache = loaded["files"]
         except Exception:
             file_cache = {}
 
+    now_local = dt.datetime.now()
+    today_local = now_local.date()
+
     # Determine date list
     if start_date is not None:
-        end = end_date or dt.datetime.now().date()
+        end = end_date or today_local
         start = start_date
         if start > end:
             start, end = end, start
-        if (end - start).days > 365:
-            start = end - dt.timedelta(days=365)
+        if (end - start).days >= MAX_RANGE_DAYS:
+            start = end - dt.timedelta(days=MAX_RANGE_DAYS - 1)
         days_span = (end - start).days + 1
         date_list = [(start + dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days_span)]
         period_label = f"{start.strftime('%b %d')} – {end.strftime('%b %d, %Y')}"
     elif mode == "calendar":
-        date_list = get_calendar_month_date_list()
-        period_label = dt.datetime.now().strftime("%B %Y")
+        date_list = get_calendar_month_date_list(year=today_local.year, month=today_local.month)
+        period_label = now_local.strftime("%B %Y")
     else:
         date_list = get_rolling_date_list(num_days=num_days, end_date=end_date)
         period_label = f"Last {len(date_list)} Days"
 
     date_set = set(date_list)
+    seen_keys: set[str] = set()
+    dirty = [False]
 
     # Scan agents
-    claude_data = scan_claude_monthly(date_set, claude_base_dir, file_cache)
-    antigravity_data = scan_antigravity_monthly(date_set, antigravity_base_dir, file_cache)
-    codex_data = scan_codex_monthly(date_set, codex_base_dir, file_cache)
+    claude_data = scan_claude_monthly(date_set, claude_base_dir, file_cache, seen_keys=seen_keys, dirty_ref=dirty)
+    antigravity_data = scan_antigravity_monthly(date_set, antigravity_base_dir, file_cache, seen_keys=seen_keys, dirty_ref=dirty)
+    codex_data = scan_codex_monthly(date_set, codex_base_dir, file_cache, seen_keys=seen_keys, dirty_ref=dirty)
 
-    # Save updated file cache
-    try:
-        with open(c_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "schemaVersion": 1,
-                "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-                "pricesVersion": prices_version,
-                "files": file_cache
-            }, f)
-    except Exception:
-        pass
+    # Evict deleted files from cache so it doesn't grow unboundedly
+    stale_keys = [k for k in file_cache if k not in seen_keys]
+    if stale_keys:
+        for k in stale_keys:
+            file_cache.pop(k, None)
+        dirty[0] = True
+
+    # Save updated file cache atomically only when modified
+    if dirty[0] or force or not c_path.exists():
+        try:
+            c_path.parent.mkdir(parents=True, exist_ok=True)
+            scanner_common.atomic_write_json(
+                c_path,
+                {
+                    "schemaVersion": 1,
+                    "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "pricesVersion": prices_version,
+                    "files": file_cache,
+                },
+                mode=0o600,
+                allow_nan=False,
+            )
+        except Exception:
+            pass
 
     # Merge daily rows
     daily_rows: list[dict[str, Any]] = []
@@ -676,11 +754,11 @@ def aggregate_monthly(
         "codex": {"tokens": 0, "cost": 0.0, "prompts": 0, "steps": 0},
     }
 
-    all_models: Counter = Counter()
+    all_models: Counter[str] = Counter()
     model_costs: defaultdict[str, float] = defaultdict(float)
 
     day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    max_day_prompts = 1
+    max_day_prompts = 0
 
     for d_str in date_list:
         parsed_dt = dt.datetime.strptime(d_str, "%Y-%m-%d").date()
@@ -728,30 +806,23 @@ def aggregate_monthly(
         day_cread = c_cread + a_cread + x_cread
 
         c_ccreate = int(c_stat.get("cacheCreationTokens", 0))
+        a_ccreate = int(a_stat.get("cacheCreationTokens", 0))
         x_ccreate = int(x_stat.get("cacheCreationTokens", 0))
-        day_ccreate = c_ccreate + x_ccreate
+        day_ccreate = c_ccreate + a_ccreate + x_ccreate
 
-        denom = day_inp + day_cread
+        # Include cache creation tokens in input denominator (matches hub_scanner/claude_scanner)
+        denom = day_inp + day_cread + day_ccreate
         day_hit_rate = round((day_cread / denom) * 100.0, 1) if denom > 0 else 0.0
 
-        # Model breakdown for day
-        day_models: Counter = Counter()
-        for m_name, m_cnt in (c_stat.get("models") or {}).items():
-            day_models[m_name] += m_cnt
-            all_models[m_name] += m_cnt
-            model_costs[m_name] += float((c_stat.get("modelCosts") or {}).get(m_name, 0.0))
-        for m_name, m_cnt in (a_stat.get("models") or {}).items():
-            day_models[m_name] += m_cnt
-            all_models[m_name] += m_cnt
-            model_costs[m_name] += float((a_stat.get("modelCosts") or {}).get(m_name, 0.0))
-        for m_name, m_cnt in (x_stat.get("models") or {}).items():
-            day_models[m_name] += m_cnt
-            all_models[m_name] += m_cnt
-            model_costs[m_name] += float((x_stat.get("modelCosts") or {}).get(m_name, 0.0))
+        day_models: Counter[str] = Counter()
+        for stat_obj in (c_stat, a_stat, x_stat):
+            for m_name, m_cnt in (stat_obj.get("models") or {}).items():
+                day_models[m_name] += m_cnt
+                all_models[m_name] += m_cnt
+                model_costs[m_name] += float((stat_obj.get("modelCosts") or {}).get(m_name, 0.0))
 
         top_m = day_models.most_common(1)[0][0] if day_models else ""
 
-        # Accumulate totals
         tot_tokens += day_tok
         tot_cost += day_cost
         tot_prompts += day_p
@@ -787,6 +858,7 @@ def aggregate_monthly(
             "inputTokens": day_inp,
             "outputTokens": day_out,
             "cacheReadTokens": day_cread,
+            "cacheCreationTokens": day_ccreate,
             "cacheHitRate": day_hit_rate,
             "topModel": top_m,
             "agents": {
@@ -797,7 +869,8 @@ def aggregate_monthly(
                     "cost": round(c_cost, 2),
                     "inputTokens": c_inp,
                     "outputTokens": c_out,
-                    "cacheReadTokens": c_cread
+                    "cacheReadTokens": c_cread,
+                    "cacheCreationTokens": c_ccreate,
                 },
                 "antigravity": {
                     "prompts": a_p,
@@ -806,7 +879,8 @@ def aggregate_monthly(
                     "cost": round(a_cost, 2),
                     "inputTokens": a_inp,
                     "outputTokens": a_out,
-                    "cacheReadTokens": a_cread
+                    "cacheReadTokens": a_cread,
+                    "cacheCreationTokens": a_ccreate,
                 },
                 "codex": {
                     "prompts": x_p,
@@ -815,22 +889,23 @@ def aggregate_monthly(
                     "cost": round(x_cost, 2),
                     "inputTokens": x_inp,
                     "outputTokens": x_out,
-                    "cacheReadTokens": x_cread
-                }
-            }
+                    "cacheReadTokens": x_cread,
+                    "cacheCreationTokens": x_ccreate,
+                },
+            },
         })
 
     # Summary calculations
-    denom_all = tot_inp + tot_cache_read
+    denom_all = tot_inp + tot_cache_read + tot_cache_create
     overall_hit_rate = round((tot_cache_read / denom_all) * 100.0, 1) if denom_all > 0 else 0.0
     days_cnt = len(date_list)
+    elapsed_days = len([d for d in date_list if d <= today_local.strftime("%Y-%m-%d")]) or days_cnt
     active_days = len([d for d in daily_rows if d["prompts"] > 0 or d["tokens"] > 0])
 
     busiest = max(daily_rows, key=lambda x: (x["prompts"], x["tokens"])) if daily_rows else {
         "date": "", "prompts": 0, "tokens": 0, "cost": 0.0
     }
 
-    # Agent breakdown formatting
     by_agent: dict[str, dict[str, Any]] = {}
     for a_id, a_stats in agent_totals.items():
         by_agent[a_id] = {
@@ -842,30 +917,39 @@ def aggregate_monthly(
             "costPercent": round((a_stats["cost"] / tot_cost) * 100.0, 1) if tot_cost > 0 else 0.0,
         }
 
-    # Top models formatting
+    # Rank models by cost descending, then tokens descending
+    ranked_models = sorted(
+        all_models.items(),
+        key=lambda kv: (model_costs[kv[0]], kv[1]),
+        reverse=True,
+    )
     model_list: list[dict[str, Any]] = []
-    for m_name, m_tok in all_models.most_common(8):
+    for m_name, m_tok in ranked_models[:8]:
         model_list.append({
             "name": m_name,
             "tokens": m_tok,
             "cost": round(model_costs[m_name], 2),
-            "sharePercent": round((m_tok / tot_tokens) * 100.0, 1) if tot_tokens > 0 else 0.0
+            "sharePercent": round((m_tok / tot_tokens) * 100.0, 1) if tot_tokens > 0 else 0.0,
         })
 
-    # Calendar Heatmap cells with 0..4 intensity levels
+    # Calendar Heatmap cells with 0..4 intensity levels (also lights up token-only active days)
     heatmap: list[dict[str, Any]] = []
     for d in daily_rows:
         p_cnt = d["prompts"]
         if p_cnt == 0:
-            level = 0
-        elif p_cnt <= max(1, max_day_prompts // 4):
-            level = 1
-        elif p_cnt <= max(2, max_day_prompts // 2):
-            level = 2
-        elif p_cnt <= max(3, (max_day_prompts * 3) // 4):
-            level = 3
-        else:
+            level = 1 if d["tokens"] > 0 else 0
+        elif max_day_prompts <= 1:
             level = 4
+        else:
+            ratio = p_cnt / max_day_prompts
+            if ratio <= 0.25:
+                level = 1
+            elif ratio <= 0.50:
+                level = 2
+            elif ratio <= 0.75:
+                level = 3
+            else:
+                level = 4
 
         heatmap.append({
             "date": d["date"],
@@ -874,13 +958,12 @@ def aggregate_monthly(
             "prompts": p_cnt,
             "tokens": d["tokens"],
             "cost": d["cost"],
-            "intensity": level
+            "intensity": level,
         })
 
-    price_info = pricing.info()
-    # Scans served from the file cache never price tokens, so check names directly
     price_info["unknownModels"] = sorted(m for m, n in all_models.items() if n > 0 and pricing.lookup(m) is None)
 
+    avg_denom = max(1, elapsed_days if mode == "calendar" else days_cnt)
     return {
         "schemaVersion": 1,
         "pricing": price_info,
@@ -888,7 +971,7 @@ def aggregate_monthly(
             "start": date_list[0] if date_list else "",
             "end": date_list[-1] if date_list else "",
             "daysCount": days_cnt,
-            "label": period_label
+            "label": period_label,
         },
         "summary": {
             "totalTokens": tot_tokens,
@@ -901,27 +984,27 @@ def aggregate_monthly(
             "totalPrompts": tot_prompts,
             "totalSteps": tot_steps,
             "activeDaysCount": active_days,
-            "avgDailyTokens": round(tot_tokens / max(1, days_cnt)),
-            "avgDailyPrompts": round(tot_prompts / max(1, days_cnt), 1),
-            "avgDailyCost": round(tot_cost / max(1, days_cnt), 2),
+            "avgDailyTokens": round(tot_tokens / avg_denom),
+            "avgDailyPrompts": round(tot_prompts / avg_denom, 1),
+            "avgDailyCost": round(tot_cost / avg_denom, 2),
             "busiestDay": {
                 "date": busiest.get("date", ""),
                 "prompts": busiest.get("prompts", 0),
                 "tokens": busiest.get("tokens", 0),
-                "cost": busiest.get("cost", 0.0)
-            }
+                "cost": busiest.get("cost", 0.0),
+            },
         },
         "byAgent": by_agent,
         "byModel": model_list,
         "daily": daily_rows,
         "heatmap": heatmap,
-        "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat()
+        "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description="Agent Hub Monthly Analytics Engine")
-    parser.add_argument("--days", type=int, default=30, help="Number of rolling days to analyze (default: 30)")
+    parser.add_argument("--days", type=int, default=30, help="Number of rolling days to analyze (1..365, default: 30)")
     parser.add_argument("--start", type=str, default=None, help="Start date (YYYY-MM-DD) for custom range")
     parser.add_argument("--end", type=str, default=None, help="End date (YYYY-MM-DD) for custom range")
     parser.add_argument("--mode", choices=["rolling", "calendar"], default="rolling", help="Analysis mode")
@@ -946,11 +1029,11 @@ def main():
             sys.exit(1)
 
     data = aggregate_monthly(
-        num_days=args.days,
+        num_days=max(1, min(MAX_RANGE_DAYS, args.days)),
         start_date=start_dt,
         end_date=end_dt,
         mode=args.mode,
-        force=args.force
+        force=args.force,
     )
 
     if args.summary:

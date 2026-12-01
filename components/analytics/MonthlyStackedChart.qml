@@ -18,47 +18,56 @@ Rectangle {
   property color trackColor: Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.12)
   property color cardColor: Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.05)
   property bool isLightTheme: false
-  property string fontFamily: "JetBrainsMono Nerd Font"
+  property string fontFamily: Style.font.family
 
   signal daySelected(int index, var dayData)
 
+  onDailyDataChanged: hoveredIndex = -1
+
   Layout.fillWidth: true
-  Layout.preferredHeight: 250
-  implicitHeight: 250
+  Layout.preferredHeight: 240
+  implicitHeight: 240
   radius: Style.cornerRadius
   color: cardColor
   border.color: isLightTheme ? Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.12)
                              : Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.05)
   border.width: 1
 
+  function _dayVal(d, agent) {
+    if (!d) return 0
+    var src = agent ? (d.agents ? d.agents[agent] : null) : d
+    if (!src) return 0
+    var raw = metric === "cost" ? src.cost : (metric === "prompts" ? src.prompts : src.tokens)
+    var n = Number(raw)
+    return (isFinite(n) && n > 0) ? n : 0
+  }
+
   readonly property real maxValue: {
-    var m = 1
-    if (!dailyData || dailyData.length === 0) return 1
+    var m = 0
+    if (!dailyData || dailyData.length === 0) return metric === "cost" ? 0.01 : 1
     for (var i = 0; i < dailyData.length; i++) {
       var d = dailyData[i]
-      var val = 0
-      if (metric === "tokens") val = Number(d.tokens || 0)
-      else if (metric === "cost") val = Number(d.cost || 0)
-      else if (metric === "prompts") val = Number(d.prompts || 0)
+      var summed = _dayVal(d, "claude") + _dayVal(d, "antigravity") + _dayVal(d, "codex")
+      var val = Math.max(summed, _dayVal(d, null))
       if (val > m) m = val
     }
-    return m
+    return m > 0 ? m : (metric === "cost" ? 0.01 : 1)
   }
 
   function formatMetricValue(val) {
+    var n = Number(val)
+    if (!isFinite(n)) n = 0
     if (metric === "tokens") {
-      var n = Number(val || 0)
       if (n >= 1e9) return (n / 1e9).toFixed(2) + "B"
       if (n >= 1e6) return (n / 1e6).toFixed(1) + "M"
       if (n >= 1e3) return (n / 1e3).toFixed(1) + "K"
-      return String(n)
+      return String(Math.round(n))
     } else if (metric === "cost") {
-      var c = Number(val || 0)
-      if (c <= 0) return "$0.00"
-      if (c < 0.01) return "<$0.01"
-      return "$" + c.toFixed(2)
+      if (n <= 0) return "$0.00"
+      if (n < 0.01) return "<$0.01"
+      return "$" + n.toFixed(2)
     } else {
-      return String(val || 0) + " prompts"
+      return String(Math.round(n)) + " prompts"
     }
   }
 
@@ -67,7 +76,6 @@ Rectangle {
     anchors.margins: 12
     spacing: 10
 
-    // Top Header & Controls Row
     RowLayout {
       Layout.fillWidth: true
       spacing: 8
@@ -75,6 +83,7 @@ Rectangle {
       ColumnLayout {
         spacing: 1
         Layout.fillWidth: true
+        Layout.minimumWidth: 0
 
         Text {
           textFormat: Text.PlainText
@@ -83,6 +92,8 @@ Rectangle {
           font.family: chartRoot.fontFamily
           font.pixelSize: 12
           font.bold: true
+          elide: Text.ElideRight
+          Layout.fillWidth: true
         }
 
         Text {
@@ -91,10 +102,11 @@ Rectangle {
           color: chartRoot.dimColor
           font.family: chartRoot.fontFamily
           font.pixelSize: 9
+          elide: Text.ElideRight
+          Layout.fillWidth: true
         }
       }
 
-      // Legend
       RowLayout {
         spacing: 10
         Layout.alignment: Qt.AlignVCenter
@@ -116,7 +128,6 @@ Rectangle {
         }
       }
 
-      // Metric Switcher Tabs
       Rectangle {
         Layout.preferredHeight: 24
         Layout.preferredWidth: 200
@@ -166,13 +177,16 @@ Rectangle {
       }
     }
 
-    // Chart Canvas Area
     Item {
       id: chartArea
       Layout.fillWidth: true
       Layout.fillHeight: true
+      clip: true
 
-      // Horizontal Grid Baseline
+      readonly property int barCount: chartRoot.dailyData ? chartRoot.dailyData.length : 0
+      readonly property int colSpacing: barCount > 120 ? 0 : (barCount > 60 ? 1 : (barCount > 35 ? 2 : 3))
+      readonly property int barSideMargin: barCount > 90 ? 0 : 1
+
       Rectangle {
         anchors.bottom: dateRow.top
         anchors.bottomMargin: 4
@@ -182,7 +196,6 @@ Rectangle {
         color: chartRoot.trackColor
       }
 
-      // Columns Layout
       RowLayout {
         id: barsRow
         anchors.left: parent.left
@@ -190,7 +203,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.bottom: dateRow.top
         anchors.bottomMargin: 6
-        spacing: (chartRoot.dailyData && chartRoot.dailyData.length > 60) ? 1 : ((chartRoot.dailyData && chartRoot.dailyData.length > 35) ? 2 : 3)
+        spacing: chartArea.colSpacing
 
         Repeater {
           model: chartRoot.dailyData || []
@@ -202,16 +215,14 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-            readonly property var ag: modelData ? modelData.agents : null
-            readonly property real cVal: Number(ag && ag.claude ? (chartRoot.metric === "cost" ? ag.claude.cost : (chartRoot.metric === "prompts" ? ag.claude.prompts : ag.claude.tokens)) : 0)
-            readonly property real aVal: Number(ag && ag.antigravity ? (chartRoot.metric === "cost" ? ag.antigravity.cost : (chartRoot.metric === "prompts" ? ag.antigravity.prompts : ag.antigravity.tokens)) : 0)
-            readonly property real xVal: Number(ag && ag.codex ? (chartRoot.metric === "cost" ? ag.codex.cost : (chartRoot.metric === "prompts" ? ag.codex.prompts : ag.codex.tokens)) : 0)
+            readonly property real cVal: chartRoot._dayVal(modelData, "claude")
+            readonly property real aVal: chartRoot._dayVal(modelData, "antigravity")
+            readonly property real xVal: chartRoot._dayVal(modelData, "codex")
             readonly property real totalVal: cVal + aVal + xVal
 
             readonly property bool isSelected: chartRoot.selectedIndex === index
             readonly property bool isHovered: chartRoot.hoveredIndex === index
 
-            // Selection / Hover Highlight Pill
             Rectangle {
               anchors.fill: parent
               radius: 3
@@ -219,45 +230,51 @@ Rectangle {
                                 : (isHovered ? Qt.rgba(chartRoot.foregroundColor.r, chartRoot.foregroundColor.g, chartRoot.foregroundColor.b, 0.06) : "transparent")
             }
 
-            // Stacked Bar Container
             Item {
+              id: stackBox
               anchors.bottom: parent.bottom
               anchors.left: parent.left
               anchors.right: parent.right
-              anchors.leftMargin: 1
-              anchors.rightMargin: 1
-              height: Math.max(totalVal > 0 ? 3 : 1, (totalVal / chartRoot.maxValue) * (colDelegate.height - 4))
+              anchors.leftMargin: chartArea.barSideMargin
+              anchors.rightMargin: chartArea.barSideMargin
+              readonly property real ratio: Math.min(1.0, Math.max(0.0, totalVal / Math.max(1e-9, chartRoot.maxValue)))
+              height: totalVal > 0 ? Math.max(3, ratio * Math.max(4, colDelegate.height - 4)) : 1
 
-              ColumnLayout {
-                anchors.fill: parent
-                spacing: 0
+              readonly property real claudeH: (totalVal > 0 && cVal > 0) ? Math.max(1, Math.round((cVal / totalVal) * stackBox.height)) : 0
+              readonly property real agyH: (totalVal > 0 && aVal > 0) ? Math.max(1, Math.round((aVal / totalVal) * stackBox.height)) : 0
+              readonly property real codexH: (totalVal > 0 && xVal > 0) ? Math.max(1, stackBox.height - claudeH - agyH) : 0
 
-                // Codex Segment (Top)
-                Rectangle {
-                  visible: xVal > 0
-                  Layout.fillWidth: true
-                  Layout.preferredHeight: Math.max(1, (xVal / Math.max(0.001, totalVal)) * parent.height)
-                  color: chartRoot.codexColor
-                  radius: (cVal === 0 && aVal === 0) ? 2 : 0
-                }
+              Rectangle {
+                id: claudeSeg
+                visible: cVal > 0
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Math.min(stackBox.height, stackBox.claudeH)
+                color: chartRoot.claudeColor
+                radius: (xVal === 0 && aVal === 0) ? 2 : 0
+              }
 
-                // Antigravity Segment (Middle)
-                Rectangle {
-                  visible: aVal > 0
-                  Layout.fillWidth: true
-                  Layout.preferredHeight: Math.max(1, (aVal / Math.max(0.001, totalVal)) * parent.height)
-                  color: chartRoot.antigravityColor
-                  radius: (xVal === 0 && cVal === 0) ? 2 : 0
-                }
+              Rectangle {
+                id: agySeg
+                visible: aVal > 0
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: claudeSeg.visible ? claudeSeg.top : parent.bottom
+                height: Math.min(Math.max(0, stackBox.height - (claudeSeg.visible ? claudeSeg.height : 0)), stackBox.agyH)
+                color: chartRoot.antigravityColor
+                radius: (xVal === 0 && cVal === 0) ? 2 : 0
+              }
 
-                // Claude Segment (Bottom)
-                Rectangle {
-                  visible: cVal > 0
-                  Layout.fillWidth: true
-                  Layout.preferredHeight: Math.max(1, (cVal / Math.max(0.001, totalVal)) * parent.height)
-                  color: chartRoot.claudeColor
-                  radius: (xVal === 0 && aVal === 0) ? 2 : 0
-                }
+              Rectangle {
+                id: codexSeg
+                visible: xVal > 0
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: agySeg.visible ? agySeg.top : (claudeSeg.visible ? claudeSeg.top : parent.bottom)
+                height: Math.max(0, stackBox.height - (claudeSeg.visible ? claudeSeg.height : 0) - (agySeg.visible ? agySeg.height : 0))
+                color: chartRoot.codexColor
+                radius: (cVal === 0 && aVal === 0) ? 2 : 0
               }
             }
 
@@ -276,14 +293,13 @@ Rectangle {
         }
       }
 
-      // Dates Row beneath bars
       RowLayout {
         id: dateRow
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         height: 14
-        spacing: (chartRoot.dailyData && chartRoot.dailyData.length > 60) ? 1 : ((chartRoot.dailyData && chartRoot.dailyData.length > 35) ? 2 : 3)
+        spacing: chartArea.colSpacing
 
         Repeater {
           model: chartRoot.dailyData || []
@@ -297,7 +313,9 @@ Rectangle {
               if (!chartRoot.dailyData || chartRoot.dailyData.length === 0) return false
               var total = chartRoot.dailyData.length
               if (index === 0 || index === total - 1) return true
-              var step = total > 60 ? 15 : (total > 35 ? 10 : 5)
+              var step = total > 180 ? 30 : (total > 60 ? 15 : (total > 35 ? 10 : 5))
+              // Avoid label collision near the final column
+              if (total - 1 - index < Math.ceil(step / 2)) return false
               return (index % step === 0)
             }
 
@@ -308,7 +326,7 @@ Rectangle {
               text: {
                 var d = modelData ? modelData.date : ""
                 if (!d) return ""
-                var parts = d.split("-")
+                var parts = String(d).split("-")
                 return parts.length === 3 ? (parts[1] + "/" + parts[2]) : d
               }
               color: chartRoot.dimColor
@@ -319,7 +337,6 @@ Rectangle {
         }
       }
 
-      // Hover Tooltip Popover
       Rectangle {
         id: tooltipBox
         visible: chartRoot.hoveredIndex >= 0 && chartRoot.hoveredIndex < (chartRoot.dailyData ? chartRoot.dailyData.length : 0)
@@ -328,7 +345,7 @@ Rectangle {
         color: chartRoot.isLightTheme ? "#FFFFFF" : "#1A1B26"
         border.color: chartRoot.isLightTheme ? Qt.rgba(0, 0, 0, 0.15) : Qt.rgba(1, 1, 1, 0.18)
         border.width: 1
-        implicitWidth: 160
+        implicitWidth: Math.max(168, Math.min(240, tCol.implicitWidth + 14))
         implicitHeight: tCol.implicitHeight + 12
 
         readonly property var hoverDay: visible ? chartRoot.dailyData[chartRoot.hoveredIndex] : null
@@ -347,63 +364,72 @@ Rectangle {
           anchors.margins: 6
           spacing: 3
 
-          RowLayout {
-            Layout.fillWidth: true
-            Text {
-              textFormat: Text.PlainText
-              text: tooltipBox.hoverDay ? (tooltipBox.hoverDay.date + " (" + tooltipBox.hoverDay.dayOfWeek + ")") : ""
-              color: chartRoot.foregroundColor
-              font.family: chartRoot.fontFamily
-              font.pixelSize: 9
-              font.bold: true
-              Layout.fillWidth: true
-            }
-          }
-
           Text {
             textFormat: Text.PlainText
-            text: tooltipBox.hoverDay ? ("Total: " + chartRoot.formatMetricValue(chartRoot.metric === "cost" ? tooltipBox.hoverDay.cost : (chartRoot.metric === "prompts" ? tooltipBox.hoverDay.prompts : tooltipBox.hoverDay.tokens))) : ""
+            text: tooltipBox.hoverDay ? (tooltipBox.hoverDay.date + " (" + tooltipBox.hoverDay.dayOfWeek + ")") : ""
             color: chartRoot.foregroundColor
             font.family: chartRoot.fontFamily
             font.pixelSize: 9
             font.bold: true
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: tooltipBox.hoverDay ? ("Total: " + chartRoot.formatMetricValue(chartRoot._dayVal(tooltipBox.hoverDay, null))) : ""
+            color: chartRoot.foregroundColor
+            font.family: chartRoot.fontFamily
+            font.pixelSize: 9
+            font.bold: true
+            elide: Text.ElideRight
+            Layout.fillWidth: true
           }
 
           Rectangle { Layout.fillWidth: true; height: 1; color: chartRoot.trackColor }
 
           RowLayout {
+            Layout.fillWidth: true
             spacing: 4
             Rectangle { width: 6; height: 6; radius: 1; color: chartRoot.claudeColor }
             Text {
               textFormat: Text.PlainText
-              text: "Claude: " + (tooltipBox.hoverDay && tooltipBox.hoverDay.agents && tooltipBox.hoverDay.agents.claude ? chartRoot.formatMetricValue(chartRoot.metric === "cost" ? tooltipBox.hoverDay.agents.claude.cost : (chartRoot.metric === "prompts" ? tooltipBox.hoverDay.agents.claude.prompts : tooltipBox.hoverDay.agents.claude.tokens)) : "0")
+              text: "Claude: " + chartRoot.formatMetricValue(chartRoot._dayVal(tooltipBox.hoverDay, "claude"))
               color: chartRoot.dimColor
               font.family: chartRoot.fontFamily
               font.pixelSize: 8
+              elide: Text.ElideRight
+              Layout.fillWidth: true
             }
           }
 
           RowLayout {
+            Layout.fillWidth: true
             spacing: 4
             Rectangle { width: 6; height: 6; radius: 1; color: chartRoot.antigravityColor }
             Text {
               textFormat: Text.PlainText
-              text: "AGY: " + (tooltipBox.hoverDay && tooltipBox.hoverDay.agents && tooltipBox.hoverDay.agents.antigravity ? chartRoot.formatMetricValue(chartRoot.metric === "cost" ? tooltipBox.hoverDay.agents.antigravity.cost : (chartRoot.metric === "prompts" ? tooltipBox.hoverDay.agents.antigravity.prompts : tooltipBox.hoverDay.agents.antigravity.tokens)) : "0")
+              text: "AGY: " + chartRoot.formatMetricValue(chartRoot._dayVal(tooltipBox.hoverDay, "antigravity"))
               color: chartRoot.dimColor
               font.family: chartRoot.fontFamily
               font.pixelSize: 8
+              elide: Text.ElideRight
+              Layout.fillWidth: true
             }
           }
 
           RowLayout {
+            Layout.fillWidth: true
             spacing: 4
             Rectangle { width: 6; height: 6; radius: 1; color: chartRoot.codexColor }
             Text {
               textFormat: Text.PlainText
-              text: "Codex: " + (tooltipBox.hoverDay && tooltipBox.hoverDay.agents && tooltipBox.hoverDay.agents.codex ? chartRoot.formatMetricValue(chartRoot.metric === "cost" ? tooltipBox.hoverDay.agents.codex.cost : (chartRoot.metric === "prompts" ? tooltipBox.hoverDay.agents.codex.prompts : tooltipBox.hoverDay.agents.codex.tokens)) : "0")
+              text: "Codex: " + chartRoot.formatMetricValue(chartRoot._dayVal(tooltipBox.hoverDay, "codex"))
               color: chartRoot.dimColor
               font.family: chartRoot.fontFamily
               font.pixelSize: 8
+              elide: Text.ElideRight
+              Layout.fillWidth: true
             }
           }
         }

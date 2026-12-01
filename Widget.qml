@@ -5,23 +5,53 @@ import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
   id: root
   moduleName: "boeycorp.agent-hub"
 
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
   property bool popupOpen: false
+  readonly property bool opened: popupOpen
   property bool analyticsOpen: false
   property bool settingsMode: false
+  property bool editingText: false
   property string currentTab: "overview" // "overview" | "claude" | "antigravity" | "codex" | "spend"
+  property bool _tabInitialized: false
   property var draftSettings: ({})
   property string settingsStatusText: ""
   property bool refreshFlash: false
   property double nowMs: Date.now()
+
+  Component.onCompleted: {
+    var defTab = root.setting("defaultTab", "overview")
+    if (defTab === "overview" || defTab === "claude" || defTab === "antigravity" || defTab === "codex" || defTab === "spend") {
+      root.currentTab = defTab
+    }
+    root._tabInitialized = true
+  }
+
+  onSettingsChanged: {
+    if (!root._tabInitialized) {
+      var defTab = root.setting("defaultTab", "overview")
+      if (defTab === "overview" || defTab === "claude" || defTab === "antigravity" || defTab === "codex" || defTab === "spend") {
+        root.currentTab = defTab
+      }
+      root._tabInitialized = true
+    }
+  }
+
   onPopupOpenChanged: {
     if (popupOpen) {
       root.nowMs = Date.now()
+    } else {
+      root.editingText = false
     }
   }
 
@@ -29,6 +59,11 @@ BarWidget {
     if (analyticsOpen) {
       root.close()
     }
+  }
+
+  function open() {
+    root.showUsage()
+    root.triggerRefresh(false)
   }
 
   function openAnalytics() {
@@ -47,17 +82,22 @@ BarWidget {
     analyticsOpen = !analyticsOpen
   }
 
-  readonly property color foreground: (bar && bar.barForeground) ? bar.barForeground : ((bar && bar.foreground) ? bar.foreground : (Color.foreground || "#D8DEE9"))
-  readonly property color background: (Color.popups && Color.popups.background) ? Color.popups.background : "#1E1E2E"
+  readonly property color barForeground: (bar && bar.barForeground) ? bar.barForeground : ((bar && bar.foreground) ? bar.foreground : (Color.foreground || "#D8DEE9"))
+  readonly property color foreground: (Color.popups && Color.popups.text) ? Color.popups.text : (Color.foreground || "#D8DEE9")
+  readonly property color background: (Color.popups && Color.popups.background) ? Color.popups.background : (Color.background || "#1E1E2E")
   readonly property color border: (Color.popups && Color.popups.border) ? Color.popups.border : "#313244"
   readonly property color urgent: (bar && bar.urgent) ? bar.urgent : (Color.urgent || "#F38BA8")
-  readonly property color accent: (bar && bar.accent) ? bar.accent : (Color.accent || "#89B4FA")
+  readonly property color accent: Color.accent || "#89B4FA"
 
   readonly property bool isLightTheme: {
-    var bg = (bar && bar.background) ? bar.background : (Color.background || "#1E1E2E")
-    var bgLum = (bg.r * 0.299 + bg.g * 0.587 + bg.b * 0.114)
+    var bgLum = (background.r * 0.299 + background.g * 0.587 + background.b * 0.114)
     var fgLum = (foreground.r * 0.299 + foreground.g * 0.587 + foreground.b * 0.114)
     return bgLum > 0.5 || fgLum < 0.5
+  }
+
+  readonly property color accentForeground: {
+    var lum = (accent.r * 0.299 + accent.g * 0.587 + accent.b * 0.114)
+    return lum > 0.55 ? "#0F141C" : "#FFFFFF"
   }
 
   readonly property color dim: isLightTheme
@@ -69,7 +109,7 @@ BarWidget {
   readonly property color cardHover: Qt.rgba(foreground.r, foreground.g, foreground.b, isLightTheme ? 0.08 : 0.085)
   readonly property color outline: Qt.rgba(foreground.r, foreground.g, foreground.b, isLightTheme ? 0.14 : 0.18)
   readonly property color track: Qt.rgba(foreground.r, foreground.g, foreground.b, isLightTheme ? 0.12 : 0.24)
-  readonly property string fontFamily: bar ? bar.fontFamily : "JetBrainsMono Nerd Font"
+  readonly property string fontFamily: (bar && bar.fontFamily) ? bar.fontFamily : Style.font.family
 
   readonly property var provider: usageMain.provider
   readonly property bool hasActiveSession: provider ? provider.hasActiveSession : false
@@ -85,6 +125,7 @@ BarWidget {
   function close() {
     popupOpen = false
     settingsMode = false
+    editingText = false
   }
 
   function triggerPress(button) {
@@ -98,11 +139,15 @@ BarWidget {
     }
 
     if (popupOpen) {
-      popupOpen = false
+      root.close()
     } else {
-      popupOpen = true
+      root.showUsage()
       triggerRefresh(false)
     }
+  }
+
+  function triggerForceRefresh() {
+    triggerRefresh(true)
   }
 
   function triggerRefresh(force) {
@@ -156,44 +201,57 @@ BarWidget {
     return out
   }
 
+  function _insertBeforeExecFlag(parts, extraArgs) {
+    if (!extraArgs || extraArgs.length === 0) return parts.slice()
+    var out = parts.slice()
+    var idx = out.indexOf("-e")
+    var dd = out.indexOf("--")
+    if (dd !== -1 && (idx === -1 || dd < idx)) idx = dd
+    if (idx === -1) return out.concat(extraArgs)
+    return out.slice(0, idx).concat(extraArgs).concat(out.slice(idx))
+  }
+
   function getTerminalArgs(cmdArgs, workspacePath) {
     var termSetting = (root.settings && root.settings.terminalCommand) ? String(root.settings.terminalCommand).trim() : ""
     var ws = workspacePath || ""
-    if (ws.indexOf("file://") === 0) ws = decodeURIComponent(ws.substring(7))
+    if (ws.indexOf("file://") === 0) {
+      try { ws = decodeURIComponent(ws.substring(7)) }
+      catch (e) { ws = ws.substring(7) }
+    }
 
     if (!termSetting) {
-      var args = ["xdg-terminal-exec"]
-      if (ws) args.push("--dir=" + ws)
-      args.push("--")
-      return args.concat(cmdArgs)
+      var defArgs = ["xdg-terminal-exec"]
+      if (ws) defArgs.push("--dir=" + ws)
+      defArgs.push("--")
+      return defArgs.concat(cmdArgs)
     }
 
     var parts = splitCommandLine(termSetting)
     if (parts === null) console.warn("terminalCommand has malformed quoting; using xdg-terminal-exec")
     if (parts === null || parts.length === 0) {
-      var args = ["xdg-terminal-exec"]
-      if (ws) args.push("--dir=" + ws)
-      args.push("--")
-      return args.concat(cmdArgs)
+      var fbArgs = ["xdg-terminal-exec"]
+      if (ws) fbArgs.push("--dir=" + ws)
+      fbArgs.push("--")
+      return fbArgs.concat(cmdArgs)
     }
 
     var bin = parts[0].split("/").pop()
     if (bin === "xdg-terminal-exec") {
-      if (ws) parts.push("--dir=" + ws)
-      parts.push("--")
+      if (ws) parts = _insertBeforeExecFlag(parts, ["--dir=" + ws])
+      if (parts.indexOf("--") === -1) parts.push("--")
       return parts.concat(cmdArgs)
     } else if (bin === "foot") {
-      if (ws) parts.push("-D", ws)
+      if (ws) parts = _insertBeforeExecFlag(parts, ["-D", ws])
       return parts.concat(cmdArgs)
     } else if (bin === "kitty") {
-      if (ws) parts.push("-d", ws)
+      if (ws) parts = _insertBeforeExecFlag(parts, ["-d", ws])
       return parts.concat(cmdArgs)
     } else if (bin === "ghostty") {
-      if (ws) parts.push("--working-directory=" + ws)
+      if (ws) parts = _insertBeforeExecFlag(parts, ["--working-directory=" + ws])
       if (parts.indexOf("-e") === -1) parts.push("-e")
       return parts.concat(cmdArgs)
     } else if (bin === "alacritty") {
-      if (ws) parts.push("--working-directory", ws)
+      if (ws) parts = _insertBeforeExecFlag(parts, ["--working-directory", ws])
       if (parts.indexOf("-e") === -1) parts.push("-e")
       return parts.concat(cmdArgs)
     } else {
@@ -206,25 +264,34 @@ BarWidget {
 
   function pathFromUrl(url) {
     var value = String(url || "")
-    if (value.indexOf("file://") === 0)
-      return decodeURIComponent(value.substring(7))
+    if (value.indexOf("file://") === 0) {
+      try { return decodeURIComponent(value.substring(7)) }
+      catch (e) { return value.substring(7) }
+    }
     return value
   }
 
   readonly property string focusScriptPath: pathFromUrl(Qt.resolvedUrl("scripts/hub_focus_or_resume.py"))
 
+  function isSafeSessionId(cid) {
+    var s = String(cid || "").trim()
+    return s.length > 0 && s.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(s) && s.charAt(0) !== "-"
+  }
+
   function resumeSession(agentId, conversationId, workspacePath, title, pid) {
-    if (!conversationId) return
+    if (!isSafeSessionId(conversationId)) return
+    var cid = String(conversationId).trim()
     var innerCmd = (agentId === "antigravity")
-      ? ["agy", "--conversation", conversationId]
+      ? ["agy", "--conversation", cid]
       : (agentId === "codex")
-        ? ["codex", "resume", conversationId]
-        : ["claude", "--resume", conversationId]
+        ? ["codex", "resume", cid]
+        : ["claude", "--resume", cid]
 
     var termArgs = getTerminalArgs(innerCmd, workspacePath)
-    var cmd = ["python3", root.focusScriptPath, "--cid", conversationId]
-    if (title) cmd = cmd.concat(["--title", title])
-    if (pid) cmd = cmd.concat(["--pid", String(pid)])
+    // Use --flag=value form so session titles starting with '-' never trigger argparse flag parsing
+    var cmd = ["python3", root.focusScriptPath, "--cid=" + cid]
+    if (title) cmd.push("--title=" + String(title))
+    if (pid) cmd.push("--pid=" + String(pid))
     cmd = cmd.concat(["--"]).concat(termArgs)
 
     try {
@@ -325,12 +392,6 @@ BarWidget {
     return c
   }
 
-  function cloneObject(value, fallback) {
-    if (value === undefined || value === null) return fallback
-    try { return JSON.parse(JSON.stringify(value)) }
-    catch (e) { return fallback }
-  }
-
   function defaultSettings() {
     return {
       refreshIntervalSec: 60,
@@ -355,7 +416,8 @@ BarWidget {
       defaultTab: "overview",
       enableClaude: true,
       enableAntigravity: true,
-      enableCodex: true
+      enableCodex: true,
+      enableLivePricing: true
     }
   }
 
@@ -363,7 +425,7 @@ BarWidget {
     var res = defaultSettings()
     if (source) {
       for (var k in source) {
-        if (source[k] !== undefined && source[k] !== null) {
+        if (k !== "id" && source[k] !== undefined && source[k] !== null) {
           res[k] = source[k]
         }
       }
@@ -373,6 +435,7 @@ BarWidget {
 
   function showUsage() {
     settingsMode = false
+    editingText = false
     popupOpen = true
     if (flick) flick.contentY = 0
     Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
@@ -388,27 +451,22 @@ BarWidget {
     Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
   }
 
-  function saveSettings() {
-    persistSettings(draftSettings)
-    usageMain.refreshAll(true)
-  }
-
   // Settings that change what the scanner does (not just how it is drawn).
   readonly property var scannerSettingKeys: [
-    "enableClaude", "enableAntigravity", "enableCodex",
+    "enableClaude", "enableAntigravity", "enableCodex", "enableLivePricing",
     "enableQuotaAlerts", "quotaWarnThreshold", "quotaCritThreshold", "notifyOnReplenish"
   ]
 
-  function setting(name, fallback) {
-    var value = root.settings ? root.settings[name] : undefined
-    return value === undefined || value === null ? fallback : value
-  }
-
-
   // ---- Limits: used/left display, thresholds, bar chips, sign-in -------------
   readonly property string limitDisplay: (root.settings && root.settings.limitDisplay === "used") ? "used" : "left"
-  readonly property real warnPct: Number(root.setting("quotaWarnThreshold", 25))
-  readonly property real critPct: Math.min(Number(root.setting("quotaCritThreshold", 10)), warnPct)
+  readonly property real warnPct: {
+    var v = Number(root.setting("quotaWarnThreshold", 25))
+    return isFinite(v) ? Math.max(1, Math.min(95, v)) : 25
+  }
+  readonly property real critPct: {
+    var v = Number(root.setting("quotaCritThreshold", 10))
+    return isFinite(v) ? Math.max(0, Math.min(v, warnPct)) : Math.min(10, warnPct)
+  }
   property bool awaitingSignIn: false
 
   function leftPct(b) {
@@ -479,9 +537,15 @@ BarWidget {
   onNeedsSignInChanged: if (!needsSignIn) awaitingSignIn = false
 
   function signIn(agentId) {
-    var st = root.agentQuotaStatus(agentId)
-    if (!st.command || st.command.length === 0) return
-    var args = root.getTerminalArgs(st.command, "")
+    // Hardcoded allowlist — never execute untrusted argv from external JSON cache
+    var allowed = {
+      "claude": ["claude", "auth", "login"],
+      "antigravity": ["agy"],
+      "codex": ["codex", "login"]
+    }
+    var cmd = allowed[agentId]
+    if (!cmd) return
+    var args = root.getTerminalArgs(cmd, "")
     try {
       Quickshell.execDetached(["uwsm-app", "--"].concat(args))
     } catch (e) {
@@ -670,14 +734,9 @@ BarWidget {
   }
 
   function draftValue(name, fallback) {
-    var value = draftSettings ? draftSettings[name] : undefined
+    var src = (root.settingsMode && draftSettings && Object.keys(draftSettings).length > 0) ? draftSettings : root.settings
+    var value = src ? src[name] : undefined
     return value === undefined || value === null ? fallback : value
-  }
-
-  function setDraftOnly(name, value) {
-    var next = normalizedSettings(draftSettings)
-    next[name] = value
-    draftSettings = next
   }
 
   function setDraftValue(name, value) {
@@ -685,21 +744,24 @@ BarWidget {
   }
 
   function updateSetting(name, value) {
-    var next = normalizedSettings(draftSettings)
+    // Always merge from live root.settings so IPC setters never reset unrelated settings to defaults
+    var base = (root.settingsMode && draftSettings && Object.keys(draftSettings).length > 0) ? draftSettings : root.settings
+    var next = normalizedSettings(base)
     next[name] = value
     draftSettings = next
     persistSettings(next)
-    settingsStatusText = "Applied"
+    settingsStatusText = strings.t("settings.applied")
     settingsStatusTimer.restart()
-    if (scannerSettingKeys.indexOf(name) !== -1) usageMain.refreshAll(false)
+    if (scannerSettingKeys.indexOf(name) !== -1) usageMain.refreshAll(true)
   }
 
   function persistSettings(payload) {
     var clean = normalizedSettings(payload)
-    if (typeof root.writeSettings === "function") {
-      root.writeSettings(clean)
-    } else if (root.settings !== undefined) {
-      root.settings = clean
+    // Apply locally first for immediate responsiveness, then persist to shell.json via Omarchy shell API
+    root.settings = clean
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
+      var entry = Object.assign({ id: root.moduleName }, clean)
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
   }
 
@@ -713,6 +775,7 @@ BarWidget {
   Main {
     id: usageMain
     settings: root.settings
+    paused: Boolean(root.bar && root.bar.shell && root.bar.shell.sessionLocked)
   }
 
   Timer {
@@ -777,7 +840,7 @@ BarWidget {
     var status = provider.hasActiveSession ? " (" + count + " active)" : " (Idle)"
     var tokensFmt = usageMain.formatNumber(provider.todayTotalTokens || 0)
     var refMs = (provider && provider.lastFullRefreshMs > 0) ? provider.lastFullRefreshMs : (provider ? provider.lastUpdatedMs : 0)
-    var ageSec = refMs > 0 ? Math.max(0, Math.floor((root.nowMs - refMs) / 1000)) : -1
+    var ageSec = refMs > 0 ? Math.max(0, Math.floor((Date.now() - refMs) / 1000)) : -1
     var refText = ""
     if (ageSec >= 0) {
       if (ageSec < 10) refText = " • Refreshed just now"
@@ -816,13 +879,14 @@ BarWidget {
       else { root.showUsage(); root.popupOpen = true }
       return "ok"
     }
-    function refresh(): string { root.triggerRefresh(true); return "ok" }
+    function refresh(): string { root.broadcast("triggerForceRefresh"); return "ok" }
     function settings(): string { root.openSettings(); return "ok" }
     function openSettings(): string { root.openSettings(); return "ok" }
     function openAnalytics(): string { root.openAnalytics(); return "ok" }
     function closeAnalytics(): string { root.closeAnalytics(); return "ok" }
     function toggleAnalytics(): string { root.toggleAnalytics(); return "ok" }
     function setAnalyticsDays(days: int): string {
+      if (days < 1 || days > 365) return "invalid days"
       if (analyticsWindowLoader.item && analyticsWindowLoader.item.provider) {
         analyticsWindowLoader.item.provider.setDays(days)
         return "ok"
@@ -837,13 +901,20 @@ BarWidget {
       return "not loaded"
     }
     function setAnalyticsCustomRange(start: string, end: string): string {
+      var isoRe = /^\d{4}-\d{2}-\d{2}$/
+      if (!isoRe.test(start) || (end && !isoRe.test(end))) return "invalid date"
       if (analyticsWindowLoader.item && analyticsWindowLoader.item.provider) {
         analyticsWindowLoader.item.provider.setCustomRange(start, end)
         return "ok"
       }
       return "not loaded"
     }
-    function setBadgeMode(mode: string): string { root.updateSetting("badgeMode", mode); return "ok" }
+    function setBadgeMode(mode: string): string {
+      var valid = ["active", "prompts", "tokens", "quota", "cost", "off"]
+      if (valid.indexOf(mode) === -1) return "invalid mode"
+      root.updateSetting("badgeMode", mode)
+      return "ok"
+    }
     function setMultiDot(enabled: bool): string { root.updateSetting("enableMultiDot", enabled); return "ok" }
     function setLimitDisplay(mode: string): string {
       if (mode !== "left" && mode !== "used") return "invalid mode"
@@ -895,18 +966,35 @@ BarWidget {
       return false
     }
 
-    width: Math.max(root.barSize, chipLayout.implicitWidth + 10)
-    height: root.barSize
+    width: root.vertical ? root.barSize : Math.max(root.barSize, chipLayout.implicitWidth + 10)
+    height: root.vertical ? Math.max(root.barSize, chipLayout.implicitHeight + 8) : root.barSize
 
-    RowLayout {
+    // Declared BEFORE chipLayout (z: -1) so inner agent dots, quota chips, and +N receive clicks & hovers
+    MouseArea {
+      id: mouseArea
+      anchors.fill: parent
+      z: -1
+      acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: if (root.bar) root.bar.showTooltip(chip, root.tooltipText())
+      onExited: if (root.bar) root.bar.hideTooltip(chip)
+      onClicked: function(mouse) { root.triggerPress(mouse.button) }
+    }
+
+    GridLayout {
       id: chipLayout
       anchors.centerIn: parent
-      spacing: 4
+      columns: root.vertical ? 1 : -1
+      rows: root.vertical ? -1 : 1
+      columnSpacing: 4
+      rowSpacing: 3
 
       Item {
         id: iconBox
         width: 14
         height: 14
+        Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
 
         Image {
           id: barIconImage
@@ -925,7 +1013,7 @@ BarWidget {
           anchors.fill: barIconImage
           source: barIconImage
           colorization: 1.0
-          colorizationColor: root.foreground
+          colorizationColor: root.barForeground
         }
 
         // Active pulse glow (legacy fallback when multi-dot is disabled)
@@ -947,13 +1035,14 @@ BarWidget {
         id: multiDotRow
         visible: chip.multiDotEnabled && chip.hasDots
         spacing: 2
-        Layout.alignment: Qt.AlignVCenter
+        Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
 
         Repeater {
           model: chip.agentList
           delegate: Item {
             id: dotDelegate
             required property var modelData
+            readonly property bool tooltipHovered: dotMouse.containsMouse
             readonly property var st: root.getAgentState(modelData.id)
             readonly property bool dotVisible: modelData.enabled && (chip.multiDotMode === "all" || (st && st.active))
 
@@ -989,6 +1078,7 @@ BarWidget {
             }
 
             MouseArea {
+              id: dotMouse
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
@@ -1025,21 +1115,22 @@ BarWidget {
             return root.severityColor(root.severityForLeft(minLeft), root.accent)
           }
           if (mode === "cost") return root.accent
-          return root.isWorking ? (root.isLightTheme ? "#059669" : "#10B981") : (root.isWaiting ? (root.isLightTheme ? "#0284C7" : "#38BDF8") : root.dim)
+          return root.isWorking ? (root.isLightTheme ? "#059669" : "#10B981") : (root.isWaiting ? (root.isLightTheme ? "#0284C7" : "#38BDF8") : root.barForeground)
         }
         font.family: root.fontFamily
         font.pixelSize: 9
         font.bold: true
-        Layout.alignment: Qt.AlignVCenter
+        Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
       }
 
       // Per-agent quota chips (a brand dot keeps the provider identifiable even while the
       // text is in the theme's alert color).
       Repeater {
-        model: chip.chipData.chips
+        model: root.vertical ? [] : chip.chipData.chips
         delegate: Item {
           id: quotaChip
           required property var modelData
+          readonly property bool tooltipHovered: quotaChipMouse.containsMouse
           readonly property string tipText: {
             var parts = [modelData.name]
             if (modelData.lines.length === 0) parts.push(modelData.reason)
@@ -1048,7 +1139,7 @@ BarWidget {
             if (modelData.reason && modelData.lines.length > 0) parts.push(modelData.reason)
             return parts.join("\n")
           }
-          readonly property color textColor: root.severityColor(modelData.severity, chip.chipColors ? modelData.color : root.foreground)
+          readonly property color textColor: root.severityColor(modelData.severity, chip.chipColors ? modelData.color : root.barForeground)
 
           implicitWidth: chipRow.implicitWidth
           implicitHeight: 14
@@ -1088,6 +1179,7 @@ BarWidget {
           }
 
           MouseArea {
+            id: quotaChipMouse
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
@@ -1105,18 +1197,21 @@ BarWidget {
 
       Text {
         id: overflowChip
-        visible: chip.chipData.overflow.length > 0
+        visible: !root.vertical && chip.chipData.overflow.length > 0
+        readonly property bool tooltipHovered: overflowMouse.containsMouse
         textFormat: Text.PlainText
         text: "+" + chip.chipData.overflow.length
-        color: root.dim
+        color: root.barForeground
         font.family: root.fontFamily
         font.pixelSize: 9
         font.bold: true
         Layout.alignment: Qt.AlignVCenter
 
         MouseArea {
+          id: overflowMouse
           anchors.fill: parent
           hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
           onEntered: {
             if (!root.bar) return
             var names = chip.chipData.overflow.map(function(m) { return m.name })
@@ -1145,24 +1240,13 @@ BarWidget {
       target: root
       function onBarChanged() { chip.syncClickRegistration() }
     }
-
-    MouseArea {
-      id: mouseArea
-      anchors.fill: parent
-      acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: if (root.bar) root.bar.showTooltip(chip, root.tooltipText())
-      onExited: if (root.bar) root.bar.hideTooltip(chip)
-      onClicked: function(mouse) { root.triggerPress(mouse.button) }
-    }
   }
 
   Item {
     id: button
     anchors.fill: parent
     implicitWidth: usageChip.width
-    implicitHeight: root.barSize
+    implicitHeight: usageChip.height
 
     UsageChip {
       id: usageChip
@@ -1188,6 +1272,7 @@ BarWidget {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: root.editingText
 
       onMoveRequested: function(dx, dy) {
         if (dy !== 0) flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, flick.contentY + dy * 56))
@@ -1199,13 +1284,14 @@ BarWidget {
         else if (t === "a" || t === "A" || t === "m" || t === "M") root.toggleAnalytics()
         else if (t === "n" || t === "N") { if (!root.settingsMode) root.newSession() }
         else if (t === "q" || t === "Q") root.close()
-        else if (t === "1") root.currentTab = "overview"
-        else if (t === "2") root.currentTab = "claude"
-        else if (t === "3") root.currentTab = "antigravity"
-        else if (t === "4") root.currentTab = "codex"
-        else if (t === "5") root.currentTab = "spend"
+        else if (!root.settingsMode && t === "1") root.currentTab = "overview"
+        else if (!root.settingsMode && t === "2") root.currentTab = "claude"
+        else if (!root.settingsMode && t === "3") root.currentTab = "antigravity"
+        else if (!root.settingsMode && t === "4") root.currentTab = "codex"
+        else if (!root.settingsMode && t === "5") root.currentTab = "spend"
         else if (!root.settingsMode && t >= "6" && t <= "9") {
-          var idx = parseInt(t) - 1
+          // 6..9 map to the 4 most recent sessions (indices 0..3)
+          var idx = parseInt(t) - 6
           var list = root.provider ? (root.provider.recentSessions || []) : []
           if (idx >= 0 && idx < list.length) {
             var s = list[idx]
@@ -1266,11 +1352,11 @@ BarWidget {
 
             Repeater {
               model: [
-                { id: "overview", label: "Overview", icon: "assets/agent-hub.svg" },
-                { id: "claude", label: "Claude Code", icon: "assets/claude.svg" },
-                { id: "antigravity", label: "Antigravity", icon: "assets/antigravity.svg" },
-                { id: "codex", label: "Codex", icon: "assets/codex.svg" },
-                { id: "spend", label: "Spend", icon: "assets/spend.svg" }
+                { id: "overview", label: strings.t("tab.overview") },
+                { id: "claude", label: "Claude Code" },
+                { id: "antigravity", label: "Antigravity" },
+                { id: "codex", label: "Codex" },
+                { id: "spend", label: strings.t("tab.spend") }
               ]
               delegate: Rectangle {
                 required property var modelData
@@ -1280,7 +1366,7 @@ BarWidget {
                 readonly property bool isSelected: root.currentTab === modelData.id
                 color: isSelected ? root.accent : (tabMouse.containsMouse ? root.cardHover : "transparent")
 
-                Behavior on color { ColorAnimation { duration: 120 } }
+                Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
                 RowLayout {
                   anchors.centerIn: parent
@@ -1289,7 +1375,7 @@ BarWidget {
                   Text {
                     textFormat: Text.PlainText
                     text: modelData.label
-                    color: isSelected ? "#FFFFFF" : (tabMouse.containsMouse ? root.foreground : root.dim)
+                    color: isSelected ? root.accentForeground : (tabMouse.containsMouse ? root.foreground : root.dim)
                     font.family: root.fontFamily
                     font.pixelSize: 10
                     font.bold: isSelected
@@ -1308,7 +1394,7 @@ BarWidget {
           }
         }
 
-        // Scrollable Body
+        // Scrollable Body (lazy-loaded per active view so closed popup / hidden tabs cost 0 CPU)
         Flickable {
           id: flick
           Layout.fillWidth: true
@@ -1327,60 +1413,86 @@ BarWidget {
             width: flick.width
             spacing: 8
 
-            // --- SETTINGS VIEW ---
-            SettingsContent {
-              visible: root.settingsMode
+            Loader {
+              active: root.popupOpen && root.settingsMode
+              visible: active
               Layout.fillWidth: true
+              sourceComponent: settingsContentComp
             }
 
-            // --- OVERVIEW TAB ---
-            OverviewContent {
-              visible: !root.settingsMode && root.currentTab === "overview"
+            Loader {
+              active: root.popupOpen && !root.settingsMode && root.currentTab === "overview"
+              visible: active
               Layout.fillWidth: true
-              provider: root.provider
+              sourceComponent: overviewContentComp
             }
 
-            // --- CLAUDE TAB ---
-            ProviderDetailContent {
-              visible: !root.settingsMode && root.currentTab === "claude"
+            Loader {
+              active: root.popupOpen && !root.settingsMode && root.currentTab === "claude"
+              visible: active
               Layout.fillWidth: true
-              agentId: "claude"
-              agentName: "Claude Code"
-              agentColor: root.agentColor("claude")
-              dataPayload: root.provider ? root.provider.claudeData : ({})
+              sourceComponent: claudeContentComp
             }
 
-            // --- ANTIGRAVITY TAB ---
-            ProviderDetailContent {
-              visible: !root.settingsMode && root.currentTab === "antigravity"
+            Loader {
+              active: root.popupOpen && !root.settingsMode && root.currentTab === "antigravity"
+              visible: active
               Layout.fillWidth: true
-              agentId: "antigravity"
-              agentName: "Antigravity"
-              agentColor: root.agentColor("antigravity")
-              dataPayload: root.provider ? root.provider.antigravityData : ({})
+              sourceComponent: agyContentComp
             }
 
-            // --- CODEX TAB ---
-            ProviderDetailContent {
-              visible: !root.settingsMode && root.currentTab === "codex"
+            Loader {
+              active: root.popupOpen && !root.settingsMode && root.currentTab === "codex"
+              visible: active
               Layout.fillWidth: true
-              agentId: "codex"
-              agentName: "Codex"
-              agentColor: root.agentColor("codex")
-              dataPayload: root.provider ? root.provider.codexData : ({})
+              sourceComponent: codexContentComp
             }
 
-            // --- SPEND TAB ---
-            SpendContent {
-              visible: !root.settingsMode && root.currentTab === "spend"
+            Loader {
+              active: root.popupOpen && !root.settingsMode && root.currentTab === "spend"
+              visible: active
               Layout.fillWidth: true
-              provider: root.provider
+              sourceComponent: spendContentComp
             }
           }
         }
       }
     }
   }
+
+  Component { id: settingsContentComp; SettingsContent { width: parent ? parent.width : 0 } }
+  Component { id: overviewContentComp; OverviewContent { width: parent ? parent.width : 0; provider: root.provider } }
+  Component {
+    id: claudeContentComp
+    ProviderDetailContent {
+      width: parent ? parent.width : 0
+      agentId: "claude"
+      agentName: "Claude Code"
+      agentColor: root.agentColor("claude")
+      dataPayload: root.provider ? root.provider.claudeData : ({})
+    }
+  }
+  Component {
+    id: agyContentComp
+    ProviderDetailContent {
+      width: parent ? parent.width : 0
+      agentId: "antigravity"
+      agentName: "Antigravity"
+      agentColor: root.agentColor("antigravity")
+      dataPayload: root.provider ? root.provider.antigravityData : ({})
+    }
+  }
+  Component {
+    id: codexContentComp
+    ProviderDetailContent {
+      width: parent ? parent.width : 0
+      agentId: "codex"
+      agentName: "Codex"
+      agentColor: root.agentColor("codex")
+      dataPayload: root.provider ? root.provider.codexData : ({})
+    }
+  }
+  Component { id: spendContentComp; SpendContent { width: parent ? parent.width : 0; provider: root.provider } }
 
   // --- SUB-COMPONENTS ---
 
@@ -1478,6 +1590,7 @@ BarWidget {
             visible: hdr.refreshing
 
             Text {
+              id: hdrMiniSpinner
               textFormat: Text.PlainText
               text: ""
               color: root.accent
@@ -1486,11 +1599,12 @@ BarWidget {
               transformOrigin: Item.Center
 
               RotationAnimation on rotation {
-                running: hdr.refreshing
+                running: root.popupOpen && hdr.visible && hdr.refreshing && !Style.reduceMotion
                 loops: Animation.Infinite
                 from: 0
                 to: 360
-                duration: 800
+                duration: Style.duration(800)
+                onRunningChanged: if (!running) hdrMiniSpinner.rotation = 0
               }
             }
 
@@ -1576,11 +1690,12 @@ BarWidget {
             transformOrigin: Item.Center
 
             RotationAnimation on rotation {
-              running: hdr.refreshing
+              running: root.popupOpen && hdr.visible && hdr.refreshing && !Style.reduceMotion
               loops: Animation.Infinite
               from: 0
               to: 360
-              duration: 800
+              duration: Style.duration(800)
+              onRunningChanged: if (!running) refBtnIcon.rotation = 0
             }
           }
 
@@ -1640,12 +1755,12 @@ BarWidget {
         color: root.accent
 
         NumberAnimation on x {
-          running: hdr.refreshing && root.popupOpen
+          running: root.popupOpen && hdr.visible && hdr.refreshing && !Style.reduceMotion
           loops: Animation.Infinite
           from: -glowPill.width
           to: refreshProgressBar.width
-          duration: 800
-          easing.type: Easing.InOutQuad
+          duration: Style.duration(800)
+          easing.type: Easing.Linear
         }
       }
     }
@@ -2598,8 +2713,9 @@ BarWidget {
                 var d = modelData ? modelData.date : ""
                 if (!d) return ""
                 var dt = new Date(d + "T00:00:00")
-                var names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-                return names[dt.getDay()] + " " + String(dt.getMonth() + 1).padStart(2, "0") + "/" + String(dt.getDate()).padStart(2, "0")
+                if (isNaN(dt.getTime())) return String(d)
+                var loc = Qt.locale(Commons.I18n.formatLocale)
+                return dt.toLocaleDateString(loc, "ddd MM/dd")
               }
               color: root.dim
               font.family: root.fontFamily
@@ -2682,21 +2798,7 @@ BarWidget {
             valColor: agentColor
           }
           StatBlock {
-            value: {
-              var cost = dataPayload ? dataPayload.todayTokenCost : undefined
-              if (cost !== undefined && cost !== null && Number(cost) > 0) {
-                return usageMain.formatCost(cost)
-              }
-              var tok = Number((dataPayload ? dataPayload.todayTotalTokens : 0) || 0)
-              if (tok > 0) {
-                var m = String((dataPayload ? dataPayload.currentModel : "") || "").toLowerCase()
-                var rate = (agentId === "claude" ? (m.indexOf("opus") !== -1 ? 0.0000043 : 0.0000015)
-                          : (agentId === "codex" ? 0.0000015
-                          : (m.indexOf("pro") !== -1 ? 0.0000015 : 0.000000025)))
-                return usageMain.formatCost(tok * rate)
-              }
-              return "$0.00"
-            }
+            value: usageMain.formatCost(dataPayload ? (dataPayload.todayTokenCost || 0) : 0)
             label: "token cost today"
             valColor: agentColor
           }
@@ -2852,7 +2954,10 @@ BarWidget {
         spacing: 4
 
         Repeater {
-          model: dataPayload ? (dataPayload.recentSessions || []).slice(0, 7) : []
+          model: {
+            var lim = Math.max(1, Math.min(15, Number(root.setting("recentSessionsLimit", 6)) || 6))
+            return dataPayload ? (dataPayload.recentSessions || []).slice(0, lim) : []
+          }
           delegate: SessionItem {
             required property var modelData
             sessionData: modelData
@@ -2878,7 +2983,7 @@ BarWidget {
       var when = ""
       if (priceInfo.updatedAt) {
         var d = new Date(priceInfo.updatedAt)
-        if (!isNaN(d.getTime())) when = " · " + Qt.formatDate(d, "d MMM")
+        if (!isNaN(d.getTime())) when = " · " + d.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "d MMM")
       }
       return "API-equivalent cost · prices: " + src + when
     }
@@ -2972,7 +3077,7 @@ BarWidget {
 
             Text {
               textFormat: Text.PlainText
-              text: (spend.days || 30) + " days active"
+              text: (cacheInfo.activeDays !== undefined ? cacheInfo.activeDays : 0) + " / " + (spend.days || 30) + " days active"
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: 9
@@ -3115,11 +3220,19 @@ BarWidget {
 
                     // Stacked Colored Segments
                     Item {
+                      id: spendStack
                       anchors.horizontalCenter: parent.horizontalCenter
                       anchors.bottom: parent.bottom
                       width: Math.max(4, Math.min(14, parent.width - 2))
                       height: (dayCost > 0) ? Math.max(4, Math.round(totalRatio * parent.height)) : 2
                       clip: true
+
+                      readonly property real cVal: Number(modelData.claudeCost || 0)
+                      readonly property real aVal: Number(modelData.antigravityCost || 0)
+                      readonly property real xVal: Number(modelData.codexCost || 0)
+                      readonly property real segSum: Math.max(0.0001, cVal + aVal + xVal)
+                      readonly property int cHeight: (dayCost > 0 && cVal > 0) ? Math.min(spendStack.height, Math.max(1, Math.round((cVal / segSum) * spendStack.height))) : (dayCost <= 0 ? 2 : 0)
+                      readonly property int aHeight: (dayCost > 0 && aVal > 0) ? Math.min(Math.max(0, spendStack.height - cHeight), Math.max(1, Math.round((aVal / segSum) * spendStack.height))) : 0
 
                       // Segment: Claude on bottom
                       Rectangle {
@@ -3127,9 +3240,9 @@ BarWidget {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
-                        height: (dayCost > 0) ? Math.max(1, Math.round(((modelData.claudeCost || 0) / dayCost) * parent.height)) : 2
+                        height: spendStack.cHeight
                         color: (dayCost > 0) ? root.agentColor("claude") : root.track
-                        visible: (modelData.claudeCost || 0) > 0 || dayCost <= 0
+                        visible: spendStack.cHeight > 0
                         radius: 1
                       }
 
@@ -3138,10 +3251,10 @@ BarWidget {
                         id: agSeg
                         anchors.left: parent.left
                         anchors.right: parent.right
-                        anchors.bottom: claudeSeg.top
-                        height: (dayCost > 0) ? Math.round(((modelData.antigravityCost || 0) / dayCost) * parent.height) : 0
+                        anchors.bottom: claudeSeg.visible ? claudeSeg.top : parent.bottom
+                        height: spendStack.aHeight
                         color: root.agentColor("antigravity")
-                        visible: (modelData.antigravityCost || 0) > 0
+                        visible: spendStack.aHeight > 0
                         radius: 1
                       }
 
@@ -3149,10 +3262,10 @@ BarWidget {
                       Rectangle {
                         anchors.left: parent.left
                         anchors.right: parent.right
-                        anchors.bottom: agSeg.top
-                        anchors.top: parent.top
+                        anchors.bottom: agSeg.visible ? agSeg.top : (claudeSeg.visible ? claudeSeg.top : parent.bottom)
+                        height: Math.max(0, spendStack.height - spendStack.cHeight - spendStack.aHeight)
                         color: root.agentColor("codex")
-                        visible: (modelData.codexCost || 0) > 0
+                        visible: spendStack.xVal > 0 && height > 0
                         radius: 1
                       }
                     }
@@ -3238,6 +3351,7 @@ BarWidget {
 
         // Segmented Proportion Bar
         Rectangle {
+          id: monthPropBar
           Layout.fillWidth: true
           Layout.preferredHeight: 6
           height: 6
@@ -3251,27 +3365,30 @@ BarWidget {
           readonly property real aCost: byAgent.antigravity ? (byAgent.antigravity.monthCost || 0) : (spend.monthByAgent ? spend.monthByAgent.antigravity : 0)
           readonly property real xCost: byAgent.codex ? (byAgent.codex.monthCost || 0) : (spend.monthByAgent ? spend.monthByAgent.codex : 0)
 
-          Row {
+          RowLayout {
             anchors.fill: parent
             spacing: 1
 
             Rectangle {
-              height: parent.height
-              width: Math.max(0, Math.round((parent.parent.cCost / parent.parent.totalCost) * parent.width))
+              Layout.fillHeight: true
+              Layout.fillWidth: true
+              Layout.preferredWidth: Math.max(1, monthPropBar.cCost)
               color: root.agentColor("claude")
-              visible: width > 0
+              visible: monthPropBar.cCost > 0
             }
             Rectangle {
-              height: parent.height
-              width: Math.max(0, Math.round((parent.parent.aCost / parent.parent.totalCost) * parent.width))
+              Layout.fillHeight: true
+              Layout.fillWidth: true
+              Layout.preferredWidth: Math.max(1, monthPropBar.aCost)
               color: root.agentColor("antigravity")
-              visible: width > 0
+              visible: monthPropBar.aCost > 0
             }
             Rectangle {
-              height: parent.height
-              width: Math.max(0, parent.width - (Math.round((parent.parent.cCost / parent.parent.totalCost) * parent.width) + Math.round((parent.parent.aCost / parent.parent.totalCost) * parent.width)))
+              Layout.fillHeight: true
+              Layout.fillWidth: true
+              Layout.preferredWidth: Math.max(1, monthPropBar.xCost)
               color: root.agentColor("codex")
-              visible: parent.parent.xCost > 0 && width > 0
+              visible: monthPropBar.xCost > 0
             }
           }
         }
@@ -3767,6 +3884,7 @@ BarWidget {
     property string label: ""
     property string settingKey: ""
     property bool fallback: false
+    readonly property bool isChecked: Boolean(root.draftValue(toggleRow.settingKey, toggleRow.fallback))
     Layout.fillWidth: true
 
     Text {
@@ -3778,8 +3896,12 @@ BarWidget {
       Layout.fillWidth: true
     }
     CheckBox {
-      checked: root.draftValue(toggleRow.settingKey, toggleRow.fallback)
-      onToggled: root.setDraftValue(toggleRow.settingKey, checked)
+      id: cb
+      checked: toggleRow.isChecked
+      onToggled: {
+        root.setDraftValue(toggleRow.settingKey, cb.checked)
+        cb.checked = Qt.binding(function() { return toggleRow.isChecked })
+      }
     }
   }
 
@@ -3788,8 +3910,13 @@ BarWidget {
     property string settingKey: ""
     property string fallback: ""
     property var choices: []
+    readonly property string selectedId: String(root.draftValue(choiceRows.settingKey, choiceRows.fallback))
     Layout.fillWidth: true
     spacing: 4
+
+    ButtonGroup {
+      id: choiceGroup
+    }
 
     Repeater {
       model: choiceRows.choices
@@ -3799,8 +3926,15 @@ BarWidget {
         spacing: 6
 
         RadioButton {
-          checked: root.draftValue(choiceRows.settingKey, choiceRows.fallback) === modelData.id
-          onToggled: root.setDraftValue(choiceRows.settingKey, modelData.id)
+          id: rb
+          ButtonGroup.group: choiceGroup
+          checked: choiceRows.selectedId === modelData.id
+          onToggled: {
+            if (rb.checked) {
+              root.setDraftValue(choiceRows.settingKey, modelData.id)
+            }
+            rb.checked = Qt.binding(function() { return choiceRows.selectedId === modelData.id })
+          }
         }
         Text {
           textFormat: Text.PlainText
@@ -3827,52 +3961,25 @@ BarWidget {
         Layout.fillWidth: true
         spacing: 6
 
-        RowLayout {
-          Layout.fillWidth: true
-          Text {
-            textFormat: Text.PlainText
-            text: "Claude Code Integration"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: 10
-            Layout.fillWidth: true
-          }
-          CheckBox {
-            checked: root.draftValue("enableClaude", true)
-            onToggled: root.setDraftValue("enableClaude", checked)
-          }
-        }
+        ToggleRow { label: "Claude Code Integration"; settingKey: "enableClaude"; fallback: true }
+        ToggleRow { label: "Google Antigravity Integration"; settingKey: "enableAntigravity"; fallback: true }
+        ToggleRow { label: "OpenAI Codex Integration"; settingKey: "enableCodex"; fallback: true }
+      }
+    }
 
-        RowLayout {
-          Layout.fillWidth: true
-          Text {
-            textFormat: Text.PlainText
-            text: "Google Antigravity Integration"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: 10
-            Layout.fillWidth: true
-          }
-          CheckBox {
-            checked: root.draftValue("enableAntigravity", true)
-            onToggled: root.setDraftValue("enableAntigravity", checked)
-          }
-        }
+    // Live Model Pricing (network opt-in/out)
+    SectionCard {
+      title: "Model Pricing"
+      subtitle: strings.t("settings.livePricing.subtitle")
 
-        RowLayout {
-          Layout.fillWidth: true
-          Text {
-            textFormat: Text.PlainText
-            text: "OpenAI Codex Integration"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: 10
-            Layout.fillWidth: true
-          }
-          CheckBox {
-            checked: root.draftValue("enableCodex", true)
-            onToggled: root.setDraftValue("enableCodex", checked)
-          }
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: 6
+
+        ToggleRow {
+          label: strings.t("settings.livePricing.title")
+          settingKey: "enableLivePricing"
+          fallback: true
         }
       }
     }
@@ -3894,9 +4001,11 @@ BarWidget {
             if (!root.provider || !root.provider.hooksKnown) return "Checking live hooks status…"
             var c = root.provider.claudeHooksInstalled ? "Claude: Active" : "Claude: Not Installed"
             var a = root.provider.antigravityHooksInstalled ? "Antigravity: Active" : "Antigravity: Not Installed"
-            return c + " · " + a
+            var line = c + " · " + a
+            if (root.provider.hooksError) line += " (" + root.provider.hooksError + ")"
+            return line
           }
-          color: root.dim
+          color: (root.provider && root.provider.hooksError) ? root.urgent : root.dim
           font.family: root.fontFamily
           font.pixelSize: 9
         }
@@ -3905,7 +4014,10 @@ BarWidget {
           spacing: 6
 
           Button {
-            text: (root.provider && root.provider.hooksInstalled) ? "Remove All Hooks" : "Install All Hooks"
+            enabled: !(root.provider && root.provider.hooksBusy)
+            text: (root.provider && root.provider.hooksBusy)
+              ? "Working…"
+              : ((root.provider && root.provider.hooksInstalled) ? "Remove All Hooks" : "Install All Hooks")
             fontFamily: root.fontFamily
             fontSize: 10
             onClicked: {
@@ -3918,6 +4030,7 @@ BarWidget {
           }
 
           Button {
+            enabled: !(root.provider && root.provider.hooksBusy)
             text: "Check Status"
             fontFamily: root.fontFamily
             fontSize: 10
@@ -3936,56 +4049,16 @@ BarWidget {
         Layout.fillWidth: true
         spacing: 6
 
-        RowLayout {
-          Layout.fillWidth: true
-          Text {
-            textFormat: Text.PlainText
-            text: "Enable Per-Agent Status Dots"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: 10
-            Layout.fillWidth: true
-          }
-          CheckBox {
-            checked: root.draftValue("enableMultiDot", true)
-            onToggled: root.setDraftValue("enableMultiDot", checked)
-          }
-        }
+        ToggleRow { label: "Enable Per-Agent Status Dots"; settingKey: "enableMultiDot"; fallback: true }
 
-        ColumnLayout {
-          Layout.fillWidth: true
-          spacing: 4
-          visible: root.draftValue("enableMultiDot", true)
-
-          RowLayout {
-            spacing: 6
-            RadioButton {
-              checked: root.draftValue("multiDotMode", "active") === "active"
-              onToggled: root.setDraftValue("multiDotMode", "active")
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: "Active agents only (Default · auto-hides idle agents)"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: 10
-            }
-          }
-
-          RowLayout {
-            spacing: 6
-            RadioButton {
-              checked: root.draftValue("multiDotMode", "active") === "all"
-              onToggled: root.setDraftValue("multiDotMode", "all")
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: "Always show all slots (dim dot when idle)"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: 10
-            }
-          }
+        ChoiceRows {
+          visible: Boolean(root.draftValue("enableMultiDot", true))
+          settingKey: "multiDotMode"
+          fallback: "active"
+          choices: [
+            { id: "active", label: "Active agents only (Default · auto-hides idle agents)" },
+            { id: "all", label: "Always show all slots (dim dot when idle)" }
+          ]
         }
       }
     }
@@ -4092,39 +4165,17 @@ BarWidget {
       title: "Top Bar Badge Display"
       subtitle: "Metric shown in the bar widget badge pill"
 
-      ColumnLayout {
-        Layout.fillWidth: true
-        spacing: 4
-
-        Repeater {
-          model: [
-            { id: "active", label: "Active Sessions count (Default)" },
-            { id: "prompts", label: "Today's prompts count" },
-            { id: "tokens", label: "Today's tokens volume" },
-            { id: "quota", label: "Tightest quota limit" },
-            { id: "cost", label: "Today's estimated cost" },
-            { id: "off", label: "Disabled (Icon only)" }
-          ]
-          delegate: RowLayout {
-            required property var modelData
-            Layout.fillWidth: true
-            spacing: 6
-
-            RadioButton {
-              checked: root.draftValue("badgeMode", "active") === modelData.id
-              onToggled: root.setDraftValue("badgeMode", modelData.id)
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.label
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: 10
-              Layout.fillWidth: true
-            }
-          }
-        }
+      ChoiceRows {
+        settingKey: "badgeMode"
+        fallback: "active"
+        choices: [
+          { id: "active", label: "Active Sessions count (Default)" },
+          { id: "prompts", label: "Today's prompts count" },
+          { id: "tokens", label: "Today's tokens volume" },
+          { id: "quota", label: "Tightest quota limit" },
+          { id: "cost", label: "Today's estimated cost" },
+          { id: "off", label: "Disabled (Icon only)" }
+        ]
       }
     }
 
@@ -4138,12 +4189,25 @@ BarWidget {
         spacing: 4
 
         TextField {
+          id: terminalField
           Layout.fillWidth: true
-          text: root.draftValue("terminalCommand", "")
           placeholderText: "xdg-terminal-exec (Default)"
           font.family: root.fontFamily
           font.pixelSize: 10
+          Component.onCompleted: text = String(root.draftValue("terminalCommand", ""))
+          onActiveFocusChanged: {
+            root.editingText = activeFocus
+            if (!activeFocus) root.setDraftValue("terminalCommand", text)
+          }
           onEditingFinished: root.setDraftValue("terminalCommand", text)
+          Keys.onEscapePressed: function(event) {
+            root.editingText = false
+            keyCatcher.forceActiveFocus()
+            event.accepted = true
+          }
+          Component.onDestruction: {
+            if (root.editingText) root.editingText = false
+          }
         }
       }
     }
@@ -4156,6 +4220,10 @@ BarWidget {
     onLoaded: {
       if (item) {
         item.visible = Qt.binding(function() { return root.analyticsOpen })
+        item.fontFamily = Qt.binding(function() { return root.fontFamily })
+        item.closeRequested.connect(function() {
+          root.analyticsOpen = false
+        })
         item.closed.connect(function() {
           root.analyticsOpen = false
         })

@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import "providers"
 
 Item {
@@ -7,30 +6,37 @@ Item {
     visible: false
 
     property var settings: ({})
+    property bool paused: false
 
     HubProvider {
         id: hubProvider
-        enabled: true
         settings: root.settings
     }
 
     property var provider: hubProvider
     property bool refreshing: hubProvider ? hubProvider.refreshing : false
-    property int refreshIntervalSec: Math.max(10, Number(root.setting("refreshIntervalSec", 60)))
+    property int refreshIntervalSec: {
+        var raw = Number(root.setting("refreshIntervalSec", 60))
+        if (!isFinite(raw) || raw < 10) return 60
+        return Math.min(1800, Math.round(raw))
+    }
 
     Timer {
         id: autoRefreshTimer
         interval: (hubProvider && hubProvider.hasActiveSession) ? 10000 : (root.refreshIntervalSec * 1000)
-        running: true
+        running: !root.paused
         repeat: true
-        triggeredOnStart: true
         onTriggered: root.refreshAll()
+    }
+
+    Component.onCompleted: {
+        if (!root.paused) root.refreshAll(false)
     }
 
     Connections {
         target: hubProvider
         function onHasActiveSessionChanged() {
-            autoRefreshTimer.restart()
+            if (autoRefreshTimer.running) autoRefreshTimer.restart()
         }
     }
 
@@ -45,41 +51,20 @@ Item {
 
     function formatNumber(n) {
         if (n === undefined || n === null) return "0"
-        if (n >= 1e6) return (n / 1e6).toFixed(1) + "M"
-        if (n >= 1e3) return (n / 1e3).toFixed(1) + "K"
-        return String(n)
+        var num = Number(n)
+        if (!isFinite(num)) return "0"
+        if (num >= 1e9) return (num / 1e9).toFixed(2) + "B"
+        if (num >= 1e6) return (num / 1e6).toFixed(1) + "M"
+        if (num >= 1e3) return (num / 1e3).toFixed(1) + "K"
+        return String(Math.round(num))
     }
 
     function formatCost(val) {
-        if (val === undefined || val === null || isNaN(val)) return "$0.00"
+        if (val === undefined || val === null) return "$0.00"
         var n = Number(val)
-        if (n <= 0) return "$0.00"
+        if (!isFinite(n) || n <= 0) return "$0.00"
         if (n < 0.01) return "<$0.01"
         if (n >= 1000) return "$" + (n / 1000).toFixed(1) + "k"
         return "$" + n.toFixed(2)
-    }
-
-    function formatDateShort(dateStr) {
-        if (!dateStr) return ""
-        var parts = dateStr.split("-")
-        if (parts.length === 3) {
-            return parts[1] + "/" + parts[2]
-        }
-        return dateStr
-    }
-
-    function formatRelativeTime(timestamp) {
-        if (!timestamp) return ""
-        try {
-            var ms = typeof timestamp === "number" ? timestamp : Date.parse(timestamp)
-            if (isNaN(ms)) return ""
-            var diff = Math.floor((Date.now() - ms) / 1000)
-            if (diff < 60) return "just now"
-            if (diff < 3600) return Math.floor(diff / 60) + "m ago"
-            if (diff < 86400) return Math.floor(diff / 3600) + "h ago"
-            return Math.floor(diff / 86400) + "d ago"
-        } catch (e) {
-            return ""
-        }
     }
 }

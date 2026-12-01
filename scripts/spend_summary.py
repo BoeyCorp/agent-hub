@@ -7,10 +7,18 @@ so the 10-60 s widget refresh never rescans transcripts.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    from scripts import pricing
+    from scripts.scanner_common import atomic_write_json, ensure_private_dir
+except ImportError:
+    import pricing  # type: ignore[no-redef]
+    from scanner_common import atomic_write_json, ensure_private_dir
 
 CACHE_FILE = "spend_summary.json"
 TTL_S = 300
@@ -29,10 +37,17 @@ def summarize(analytics: dict[str, Any]) -> dict[str, Any]:
     def agent_tokens(rows: list[dict[str, Any]], agent: str) -> int:
         return sum(int(((r.get("agents") or {}).get(agent) or {}).get("tokens", 0)) for r in rows)
 
+    summary_data = analytics.get("summary") or {}
+    by_agent_analytics = analytics.get("byAgent") or {}
+
     today = daily[-1] if daily else {}
-    week_cost = round(sum(float(r.get("cost", 0.0)) for r in last7), 2)
-    month_cost = round(sum(float(r.get("cost", 0.0)) for r in daily), 2)
-    avg_daily_week = round(week_cost / max(1, len(last7)), 2)
+    raw_week_cost = sum(float(r.get("cost", 0.0)) for r in last7)
+    week_cost = round(raw_week_cost, 2)
+    raw_month_cost = float(summary_data["totalCost"]) if "totalCost" in summary_data else sum(float(r.get("cost", 0.0)) for r in daily)
+    month_cost = round(raw_month_cost, 2)
+    days_week = max(1, len(last7))
+    avg_daily_week_exact = raw_week_cost / days_week
+    avg_daily_week = round(avg_daily_week_exact, 2)
 
     # Graphical 14-day history for timeline/histogram charts
     daily_history: list[dict[str, Any]] = []
@@ -53,25 +68,29 @@ def summarize(analytics: dict[str, Any]) -> dict[str, Any]:
             "codexCost": round(float(((r.get("agents") or {}).get("codex") or {}).get("cost", 0.0)), 2),
         })
 
-    # Agent breakdown with 7d and 30d spend & token metrics
-    by_agent_analytics = analytics.get("byAgent") or {}
+    # Agent breakdown with 7d and 30d spend & token metrics (consistent between monthByAgent and byAgentDetail)
     by_agent_detail: dict[str, dict[str, Any]] = {}
+    month_by_agent: dict[str, float] = {}
+    week_by_agent: dict[str, float] = {}
     for a in AGENTS:
         a_stat = by_agent_analytics.get(a) or {}
-        m_cost = round(float(a_stat.get("cost", 0.0)) or agent_cost(daily, a), 2)
+        m_cost = round(float(a_stat["cost"]), 2) if "cost" in a_stat else agent_cost(daily, a)
         w_cost = agent_cost(last7, a)
         w_tokens = agent_tokens(last7, a)
-        m_tokens = int(a_stat.get("tokens", 0)) or agent_tokens(daily, a)
+        m_tokens = int(a_stat["tokens"]) if "tokens" in a_stat else agent_tokens(daily, a)
+        month_by_agent[a] = m_cost
+        week_by_agent[a] = w_cost
         by_agent_detail[a] = {
             "weekCost": w_cost,
             "monthCost": m_cost,
             "weekTokens": w_tokens,
             "monthTokens": m_tokens,
-            "costPercent": round((m_cost / max(0.01, month_cost)) * 100.0, 1) if month_cost > 0 else 0.0,
+            "costPercent": min(100.0, round((m_cost / max(0.01, month_cost)) * 100.0, 1)) if month_cost > 0 else 0.0,
         }
 
-    # Top models by spend
-    raw_models = analytics.get("byModel") or []
+    # Top models ranked by spend (with tokens as tiebreaker)
+    raw_models = list(analytics.get("byModel") or [])
+    raw_models.sort(key=lambda m: (float(m.get("cost", 0.0)), int(m.get("tokens", 0))), reverse=True)
     top_models: list[dict[str, Any]] = []
     for m in raw_models[:6]:
         top_models.append({
@@ -82,7 +101,6 @@ def summarize(analytics: dict[str, Any]) -> dict[str, Any]:
         })
 
     # Cache savings & summary metrics
-    summary_data = analytics.get("summary") or {}
     cache_savings = {
         "cacheReadTokens": int(summary_data.get("totalCacheReadTokens", 0)),
         "overallCacheHitRate": float(summary_data.get("overallCacheHitRate", 0.0)),
@@ -95,10 +113,10 @@ def summarize(analytics: dict[str, Any]) -> dict[str, Any]:
         "weekCost": week_cost,
         "monthCost": month_cost,
         "avgDailyCost": avg_daily_week,
-        "projectedMonthCost": round(avg_daily_week * 30, 2),
+        "projectedMonthCost": round(avg_daily_week_exact * 30.0, 2),
         "days": len(daily),
-        "weekByAgent": {a: agent_cost(last7, a) for a in AGENTS},
-        "monthByAgent": {a: agent_cost(daily, a) for a in AGENTS},
+        "weekByAgent": week_by_agent,
+        "monthByAgent": month_by_agent,
         # Graphical & extended spend data
         "dailyHistory": daily_history,
         "peakDailyCost": peak_daily_cost,
@@ -114,15 +132,25 @@ def get_spend(
     now: float | None = None,
     ttl: float = TTL_S,
     aggregate: Callable[[], dict[str, Any]] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Return the spend summary, recomputing at most once per ``ttl`` seconds."""
+    """Return the spend summary, recomputing at most once per ``ttl`` seconds (or on date/price change)."""
     now = time.time() if now is None else now
+    today_local = dt.datetime.now().strftime("%Y-%m-%d")
+    prices_ver = pricing.version(cache_dir) if aggregate is None else ""
     path = Path(cache_dir) / CACHE_FILE
+
+    stale_cached: dict[str, Any] | None = None
     try:
         with open(path, "r", encoding="utf-8") as f:
             cached = json.load(f)
-        if isinstance(cached, dict) and now - float(cached.get("computedAt", 0)) < ttl:
-            return cached
+        if isinstance(cached, dict) and "monthCost" in cached:
+            stale_cached = cached
+            age = now - float(cached.get("computedAt", 0))
+            same_day = cached.get("localDate") in (None, today_local)
+            same_prices = (not prices_ver) or cached.get("pricesVersion") == prices_ver
+            if not force and 0 <= age < ttl and same_day and same_prices:
+                return cached
     except Exception:
         pass
 
@@ -135,15 +163,15 @@ def get_spend(
             aggregate = lambda: monthly_analytics.aggregate_monthly(num_days=30)  # noqa: E731
         result = summarize(aggregate())
     except Exception:
-        return {}
+        return stale_cached if stale_cached is not None else {}
 
     result["computedAt"] = now
+    result["localDate"] = today_local
+    if prices_ver:
+        result["pricesVersion"] = prices_ver
     try:
-        Path(cache_dir).mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(result, f)
-        tmp.replace(path)
+        ensure_private_dir(Path(cache_dir))
+        atomic_write_json(path, result, mode=0o600, allow_nan=False)
     except Exception:
         pass
     return result
