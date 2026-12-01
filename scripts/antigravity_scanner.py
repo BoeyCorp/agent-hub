@@ -75,18 +75,28 @@ def read_configured_model(base_dir: Path | None = None) -> str:
     return "Gemini 3.8 Flash (High)"
 
 
-_MODEL_SELECTION = re.compile(r"Model Selection` from .*? to (.+?)\.\s*(?:No need|$)", re.MULTILINE)
+_MODEL_SELECTION = re.compile(
+    r"<(?:USER_)?SETTINGS_CHANGE>\s+The user changed setting `Model Selection` from [^\n]*? to ([^\n]+?)\.\s*(?:No need|$)",
+    re.MULTILINE,
+)
+_VALID_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()/+:-]*$")
 
 
 def model_from_step_content(content: Any) -> str:
     """Model named by a transcript step that records a `Model Selection` change, else ""."""
-    if not isinstance(content, str) or "Model Selection" not in content:
+    if not isinstance(content, str) or "SETTINGS_CHANGE>" not in content or "Model Selection" not in content:
         return ""
     match = _MODEL_SELECTION.search(content)
     if not match:
         return ""
     m = sanitize_plain_text(match.group(1).strip().replace("`", ""), 80)
-    if m and len(m) < 60 and not m.lower().startswith("comment") and m.lower() != "none":
+    if (
+        m
+        and len(m) < 60
+        and not m.lower().startswith("comment")
+        and m.lower() != "none"
+        and _VALID_MODEL_NAME.match(m)
+    ):
         return m
     return ""
 
@@ -447,15 +457,15 @@ def parse_transcripts(
 
     recent_dates_set = set(recent_dates) if recent_dates else set()
 
-    # Load incremental transcript stats cache
+    # Load incremental transcript stats cache (versioned to invalidate on parser fixes)
     cache_file = (base_dir / "cache" / "transcript_stats_cache.json") if base_dir else None
     cache: dict[str, Any] = {}
     if cache_file and cache_file.exists():
         try:
             with open(cache_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    cache = loaded
+                if isinstance(loaded, dict) and loaded.get("_version") == 3 and isinstance(loaded.get("files"), dict):
+                    cache = loaded["files"]
         except Exception:
             cache = {}
 
@@ -532,10 +542,12 @@ def parse_transcripts(
                             created_at = step.get("created_at") or ""
                             step_day = local_date_from_timestamp(created_at)
 
-                            # Model detection
-                            m = model_from_step_content(content)
-                            if m:
-                                entry_model = m
+                            # Model detection (only on user/system settings-change steps, never tool output)
+                            step_type = step.get("type")
+                            if step_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                                m = model_from_step_content(content)
+                                if m:
+                                    entry_model = m
 
                             total_steps += 1
                             steps_by_date[step_day] += 1
@@ -669,7 +681,7 @@ def parse_transcripts(
     if cache_dirty and cache_file:
         try:
             scanner_common.ensure_private_dir(cache_file.parent)
-            scanner_common.atomic_write_json(cache_file, cache, mode=0o600, allow_nan=False)
+            scanner_common.atomic_write_json(cache_file, {"_version": 3, "files": cache}, mode=0o600, allow_nan=False)
         except Exception:
             pass
 

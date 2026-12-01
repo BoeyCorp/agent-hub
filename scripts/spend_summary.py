@@ -137,7 +137,13 @@ def get_spend(
     """Return the spend summary, recomputing at most once per ``ttl`` seconds (or on date/price change)."""
     now = time.time() if now is None else now
     today_local = dt.datetime.now().strftime("%Y-%m-%d")
-    prices_ver = pricing.version(cache_dir) if aggregate is None else ""
+    prices_ver = ""
+    if aggregate is None:
+        try:
+            import monthly_analytics as _ma
+        except ImportError:
+            from scripts import monthly_analytics as _ma
+        prices_ver = f"{_ma.SCAN_VERSION}:{pricing.version(cache_dir)}"
     path = Path(cache_dir) / CACHE_FILE
 
     stale_cached: dict[str, Any] | None = None

@@ -572,6 +572,43 @@ class TestT3CodeProviderSupport(unittest.TestCase):
             self.assertEqual(res["todayPrompts"], 1)
             self.assertEqual(res["todayTotalTokens"], 800)
 
+    def test_model_from_step_content_rejects_template_placeholders_and_tool_outputs(self):
+        # Must reject code/test placeholders like `{}`
+        self.assertEqual(
+            antigravity_scanner.model_from_step_content(
+                "<SETTINGS_CHANGE> The user changed setting `Model Selection` from {} to {}. No need to comment on this change."
+            ),
+            "",
+        )
+        # Must accept genuine Antigravity settings-change notification (USER_SETTINGS_CHANGE and legacy SETTINGS_CHANGE)
+        self.assertEqual(
+            antigravity_scanner.model_from_step_content(
+                "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 3.8 Flash (High). No need to comment on this change."
+            ),
+            "Gemini 3.8 Flash (High)",
+        )
+        self.assertEqual(
+            antigravity_scanner.model_from_step_content(
+                "<SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Claude Opus 5.5 (High). No need to comment on this change."
+            ),
+            "Claude Opus 5.5 (High)",
+        )
+        # GENERIC tool output containing a real-looking SETTINGS_CHANGE must NOT hijack model name
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            day = "2026-10-10"
+            tpath = base / "brain" / "conv-safe" / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True)
+            tpath.write_text(
+                "\n".join([
+                    json.dumps({"created_at": f"{day}T10:00:00Z", "type": "GENERIC", "content": "<SETTINGS_CHANGE> The user changed setting `Model Selection` from None to FakeModel 9.9. No need"}),
+                    json.dumps({"created_at": f"{day}T10:01:00Z", "type": "PLANNER_RESPONSE", "input_tokens": 100, "output_tokens": 20}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            res = monthly_analytics.scan_antigravity_monthly({day}, base, {})[day]
+            self.assertNotIn("FakeModel 9.9", res["models"])
+
     def test_hub_hooks_installs_and_removes_t3_antigravity_hooks(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

@@ -571,18 +571,24 @@ def parse_transcripts(
     seen_file_keys: set[str] = set()
 
     try:
-        file_entries: list[tuple[float, int, Path]] = []
+        file_entries: list[tuple[float, int, Path, bool]] = []
         for p in projects_dir.glob("*/*.jsonl"):
             try:
                 st = p.stat()
-                file_entries.append((st.st_mtime, st.st_size, p))
+                file_entries.append((st.st_mtime, st.st_size, p, False))
+            except OSError:
+                continue
+        for p in projects_dir.glob("*/*/subagents/*.jsonl"):
+            try:
+                st = p.stat()
+                file_entries.append((st.st_mtime, st.st_size, p, True))
             except OSError:
                 continue
         file_entries.sort(key=lambda item: item[0], reverse=True)
 
         found_latest_model = False
 
-        for mtime, size, p in file_entries:
+        for mtime, size, p, is_subagent_file in file_entries:
             conv_id = sanitize_plain_text(p.stem, 100)
             file_key = str(p)
             seen_file_keys.add(file_key)
@@ -760,7 +766,7 @@ def parse_transcripts(
             session_step_counts[conv_id] = total_steps
             if file_cwd:
                 session_cwds[conv_id] = file_cwd
-            if prompts_by_date or file_first_prompt or file_last_prompt:
+            if not is_subagent_file and (prompts_by_date or file_first_prompt or file_last_prompt):
                 session_prompts[conv_id] = {
                     "first": file_first_prompt,
                     "last": file_last_prompt,

@@ -24,7 +24,7 @@ except ImportError:
 
 
 # Increase when a scan change makes cached per-file results wrong
-SCAN_VERSION = 4
+SCAN_VERSION = 6
 MAX_RANGE_DAYS = 365
 
 
@@ -411,7 +411,11 @@ def scan_antigravity_monthly(
                         elif etype == "USER_INPUT":
                             file_daily[day]["prompts"] += 1
 
-                        m = antigravity_scanner.model_from_step_content(entry.get("content"))
+                        m = (
+                            antigravity_scanner.model_from_step_content(entry.get("content"))
+                            if etype in ("USER_INPUT", "SYSTEM_MESSAGE")
+                            else ""
+                        )
                         if m:
                             if current_model is None and pre_selection_steps:
                                 for p_day, p_in, p_out, p_read in pre_selection_steps:
