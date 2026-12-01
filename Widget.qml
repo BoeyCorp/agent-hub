@@ -3914,10 +3914,6 @@ BarWidget {
     Layout.fillWidth: true
     spacing: 4
 
-    ButtonGroup {
-      id: choiceGroup
-    }
-
     Repeater {
       model: choiceRows.choices
       delegate: RowLayout {
@@ -3927,12 +3923,10 @@ BarWidget {
 
         RadioButton {
           id: rb
-          ButtonGroup.group: choiceGroup
+          autoExclusive: false
           checked: choiceRows.selectedId === modelData.id
-          onToggled: {
-            if (rb.checked) {
-              root.setDraftValue(choiceRows.settingKey, modelData.id)
-            }
+          onClicked: {
+            root.setDraftValue(choiceRows.settingKey, modelData.id)
             rb.checked = Qt.binding(function() { return choiceRows.selectedId === modelData.id })
           }
         }
@@ -3943,6 +3937,12 @@ BarWidget {
           font.family: root.fontFamily
           font.pixelSize: 10
           Layout.fillWidth: true
+
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.setDraftValue(choiceRows.settingKey, modelData.id)
+          }
         }
       }
     }
