@@ -3833,6 +3833,9 @@ BarWidget {
   }
 
   // --- SETTINGS VIEW CONTENT ---
+  // Settings controls follow the Omarchy standard (same as boeycorp.face-unlock):
+  // ToggleSwitch for booleans and exclusive choices, and a BorderSurface
+  // segmented stepper (− / value / +) for stepped numbers.
   component StepperRow: RowLayout {
     id: stepper
     property string label: ""
@@ -3843,9 +3846,18 @@ BarWidget {
     property int stepSize: 1
     property string suffix: ""
     readonly property int current: Number(root.draftValue(settingKey, fallback))
+    readonly property bool canDec: enabled && current > minValue
+    readonly property bool canInc: enabled && current < maxValue
+    readonly property real corner: Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, 6) : 0
+
+    function step(delta) {
+      var next = Math.max(minValue, Math.min(maxValue, current + delta * stepSize))
+      if (next !== current) root.setDraftValue(settingKey, next)
+    }
 
     Layout.fillWidth: true
-    spacing: 6
+    spacing: 10
+    opacity: enabled ? 1 : 0.45
 
     Text {
       textFormat: Text.PlainText
@@ -3853,29 +3865,120 @@ BarWidget {
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: 10
+      wrapMode: Text.WordWrap
       Layout.fillWidth: true
+      Layout.alignment: Qt.AlignVCenter
     }
-    Button {
-      text: "−"
-      fontFamily: root.fontFamily
-      fontSize: 10
-      onClicked: root.setDraftValue(stepper.settingKey, Math.max(stepper.minValue, stepper.current - stepper.stepSize))
-    }
-    Text {
-      textFormat: Text.PlainText
-      text: stepper.current + stepper.suffix
-      color: root.foreground
-      font.family: root.fontFamily
-      font.pixelSize: 10
-      font.bold: true
-      horizontalAlignment: Text.AlignHCenter
-      Layout.preferredWidth: 38
-    }
-    Button {
-      text: "+"
-      fontFamily: root.fontFamily
-      fontSize: 10
-      onClicked: root.setDraftValue(stepper.settingKey, Math.min(stepper.maxValue, stepper.current + stepper.stepSize))
+
+    BorderSurface {
+      id: stepBox
+      readonly property bool hot: decMouse.containsMouse || incMouse.containsMouse
+      radius: stepper.corner
+      color: Style.normalFillFor(root.foreground, root.accent)
+      borderSpec: Border.controlSpec(hot ? "hover-cursor" : "normal", root.foreground, root.accent)
+      implicitWidth: stepCtrl.implicitWidth + borderLeft + borderRight
+      implicitHeight: 24 + borderTop + borderBottom
+      Layout.alignment: Qt.AlignVCenter
+
+      Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+      Row {
+        id: stepCtrl
+        anchors.centerIn: parent
+        height: 24
+
+        Rectangle {
+          width: 24
+          height: parent.height
+          radius: Math.max(0, stepper.corner - 1)
+          color: !stepper.canDec ? "transparent"
+            : decMouse.pressed ? Style.pressedFillFor(root.foreground, root.accent)
+            : decMouse.containsMouse ? Style.hoverFillFor(root.foreground, root.accent)
+            : "transparent"
+          Behavior on color { ColorAnimation { duration: Style.duration(100) } }
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "−"
+            font.family: root.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+            color: stepper.canDec ? (decMouse.containsMouse ? root.accent : root.foreground) : root.dim
+            opacity: stepper.canDec ? 1 : 0.45
+          }
+
+          MouseArea {
+            id: decMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: stepper.canDec
+            cursorShape: stepper.canDec ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: stepper.step(-1)
+          }
+        }
+
+        Rectangle {
+          width: 1
+          height: parent.height - 8
+          anchors.verticalCenter: parent.verticalCenter
+          color: root.outline
+        }
+
+        Item {
+          width: Math.max(48, stepValue.implicitWidth + 14)
+          height: parent.height
+
+          Text {
+            id: stepValue
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: stepper.current + stepper.suffix
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            font.bold: true
+          }
+        }
+
+        Rectangle {
+          width: 1
+          height: parent.height - 8
+          anchors.verticalCenter: parent.verticalCenter
+          color: root.outline
+        }
+
+        Rectangle {
+          width: 24
+          height: parent.height
+          radius: Math.max(0, stepper.corner - 1)
+          color: !stepper.canInc ? "transparent"
+            : incMouse.pressed ? Style.pressedFillFor(root.foreground, root.accent)
+            : incMouse.containsMouse ? Style.hoverFillFor(root.foreground, root.accent)
+            : "transparent"
+          Behavior on color { ColorAnimation { duration: Style.duration(100) } }
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "+"
+            font.family: root.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+            color: stepper.canInc ? (incMouse.containsMouse ? root.accent : root.foreground) : root.dim
+            opacity: stepper.canInc ? 1 : 0.45
+          }
+
+          MouseArea {
+            id: incMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            enabled: stepper.canInc
+            cursorShape: stepper.canInc ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: stepper.step(1)
+          }
+        }
+      }
     }
   }
 
@@ -3886,6 +3989,8 @@ BarWidget {
     property bool fallback: false
     readonly property bool isChecked: Boolean(root.draftValue(toggleRow.settingKey, toggleRow.fallback))
     Layout.fillWidth: true
+    spacing: 10
+    opacity: enabled ? 1 : 0.45
 
     Text {
       textFormat: Text.PlainText
@@ -3893,18 +3998,27 @@ BarWidget {
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: 10
+      wrapMode: Text.WordWrap
       Layout.fillWidth: true
+      Layout.alignment: Qt.AlignVCenter
     }
-    CheckBox {
-      id: cb
+
+    ToggleSwitch {
       checked: toggleRow.isChecked
-      onToggled: {
-        root.setDraftValue(toggleRow.settingKey, cb.checked)
-        cb.checked = Qt.binding(function() { return toggleRow.isChecked })
-      }
+      interactive: toggleRow.enabled
+      cursorRing: true
+      trackHeight: 18
+      cursorPad: Style.space(3)
+      foreground: root.foreground
+      accent: root.accent
+      Layout.alignment: Qt.AlignVCenter
+      Layout.rightMargin: -cursorPad
+      onToggled: root.setDraftValue(toggleRow.settingKey, !toggleRow.isChecked)
     }
   }
 
+  // Exclusive choice list: each option uses Omarchy's ToggleSwitch. Turning one
+  // option on selects it; the selected option cannot be turned off directly.
   component ChoiceRows: ColumnLayout {
     id: choiceRows
     property string settingKey: ""
@@ -3913,35 +4027,42 @@ BarWidget {
     readonly property string selectedId: String(root.draftValue(choiceRows.settingKey, choiceRows.fallback))
     Layout.fillWidth: true
     spacing: 4
+    opacity: enabled ? 1 : 0.45
 
     Repeater {
       model: choiceRows.choices
       delegate: RowLayout {
+        id: choiceItem
         required property var modelData
+        readonly property bool selected: choiceRows.selectedId === modelData.id
         Layout.fillWidth: true
-        spacing: 6
+        Layout.minimumHeight: 24
+        spacing: 10
 
-        RadioButton {
-          id: rb
-          autoExclusive: false
-          checked: choiceRows.selectedId === modelData.id
-          onClicked: {
-            root.setDraftValue(choiceRows.settingKey, modelData.id)
-            rb.checked = Qt.binding(function() { return choiceRows.selectedId === modelData.id })
-          }
-        }
         Text {
           textFormat: Text.PlainText
-          text: modelData.label
-          color: root.foreground
+          text: choiceItem.modelData.label
+          color: choiceItem.selected ? root.foreground : root.dim
           font.family: root.fontFamily
           font.pixelSize: 10
+          elide: Text.ElideRight
           Layout.fillWidth: true
+          Layout.alignment: Qt.AlignVCenter
+        }
 
-          MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.setDraftValue(choiceRows.settingKey, modelData.id)
+        ToggleSwitch {
+          checked: choiceItem.selected
+          interactive: choiceRows.enabled && !choiceItem.selected
+          // Constant ring keeps the implicit size stable when selection flips.
+          cursorRing: true
+          trackHeight: 18
+          cursorPad: Style.space(3)
+          foreground: root.foreground
+          accent: root.accent
+          Layout.alignment: Qt.AlignVCenter
+          Layout.rightMargin: -cursorPad
+          onToggled: {
+            if (!choiceItem.selected) root.setDraftValue(choiceRows.settingKey, choiceItem.modelData.id)
           }
         }
       }
