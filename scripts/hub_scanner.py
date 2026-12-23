@@ -81,13 +81,13 @@ def normalize_combined_tools(
     """Combine and normalize tool executions across Claude Code, Antigravity, and Codex."""
     cx = codex_tools or {}
     norm = {
-        "Terminal / Commands": claude_tools.get("Bash", 0) + antigravity_tools.get("run_command", 0) + cx.get("bash", 0) + cx.get("exec_command", 0),
+        "Terminal / Commands": claude_tools.get("Bash", 0) + antigravity_tools.get("run_command", 0) + cx.get("bash", 0) + cx.get("exec_command", 0) + cx.get("terminal", 0) + cx.get("execute_code", 0),
         "File Viewing / Reading": claude_tools.get("Read", 0) + antigravity_tools.get("view_file", 0) + cx.get("read_file", 0) + cx.get("view_file", 0),
-        "File Editing": claude_tools.get("Edit", 0) + antigravity_tools.get("replace_file_content", 0) + cx.get("edit_file", 0) + cx.get("patch_file", 0),
+        "File Editing": claude_tools.get("Edit", 0) + antigravity_tools.get("replace_file_content", 0) + cx.get("edit_file", 0) + cx.get("patch_file", 0) + cx.get("patch", 0),
         "File Writing": claude_tools.get("Write", 0) + antigravity_tools.get("write_to_file", 0) + cx.get("write_file", 0),
-        "Code & File Search": claude_tools.get("Grep", 0) + claude_tools.get("Glob", 0) + antigravity_tools.get("grep_search", 0) + antigravity_tools.get("find_by_name", 0) + cx.get("file_search", 0) + cx.get("grep", 0),
+        "Code & File Search": claude_tools.get("Grep", 0) + claude_tools.get("Glob", 0) + antigravity_tools.get("grep_search", 0) + antigravity_tools.get("find_by_name", 0) + cx.get("file_search", 0) + cx.get("grep", 0) + cx.get("search_files", 0),
         "Subagents & Tasks": claude_tools.get("Agent", 0) + claude_tools.get("Task", 0) + antigravity_tools.get("invoke_subagent", 0) + antigravity_tools.get("manage_task", 0),
-        "Web & Online Search": claude_tools.get("WebFetch", 0) + claude_tools.get("WebSearch", 0) + antigravity_tools.get("search_web", 0) + antigravity_tools.get("read_url_content", 0) + cx.get("web_search", 0),
+        "Web & Online Search": claude_tools.get("WebFetch", 0) + claude_tools.get("WebSearch", 0) + antigravity_tools.get("search_web", 0) + antigravity_tools.get("read_url_content", 0) + cx.get("web_search", 0) + cx.get("web_extract", 0),
     }
     for k, v in claude_tools.items():
         if k not in ("Bash", "Read", "Edit", "Write", "Grep", "Glob", "Agent", "Task", "WebFetch", "WebSearch"):
@@ -96,7 +96,7 @@ def normalize_combined_tools(
         if k not in ("run_command", "view_file", "replace_file_content", "write_to_file", "grep_search", "find_by_name", "invoke_subagent", "manage_task", "search_web", "read_url_content"):
             norm[f"Antigravity: {k}"] = v
     for k, v in cx.items():
-        if k not in ("bash", "exec_command", "read_file", "view_file", "edit_file", "patch_file", "write_file", "file_search", "grep", "web_search"):
+        if k not in ("bash", "exec_command", "terminal", "execute_code", "read_file", "view_file", "edit_file", "patch_file", "patch", "write_file", "file_search", "grep", "search_files", "web_search", "web_extract"):
             norm[f"Codex: {k}"] = v
 
     return {k: v for k, v in sorted(norm.items(), key=lambda x: x[1], reverse=True) if v > 0}

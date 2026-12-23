@@ -92,7 +92,24 @@ def credentials_missing(agent_id: str, home: Path, base_dir: Path | None = None)
             if os.environ.get("CODEX_HOME")
             else home / ".codex"
         )
-        return not (root / "auth.json").exists()
+        if (root / "auth.json").exists():
+            return False
+        hermes_root = (
+            Path(os.environ["HERMES_HOME"]).expanduser()
+            if os.environ.get("HERMES_HOME")
+            else home / ".hermes"
+        )
+        hermes_auth = hermes_root / "auth.json"
+        if hermes_auth.is_file():
+            try:
+                data = json.loads(hermes_auth.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    oc = (data.get("providers") or {}).get("openai-codex")
+                    if isinstance(oc, dict) and ((oc.get("tokens") or {}).get("access_token") or oc.get("access_token")):
+                        return False
+            except Exception:
+                pass
+        return True
     return False
 
 

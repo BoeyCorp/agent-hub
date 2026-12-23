@@ -480,9 +480,12 @@ def scan_codex_monthly(
     file_cache: dict[str, Any] | None = None,
     seen_keys: set[str] | None = None,
     dirty_ref: list[bool] | None = None,
+    hermes_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Scan ~/.codex for monthly activity with incremental session caching."""
+    """Scan ~/.codex (and Hermes Agent openai-codex state.db) for monthly activity."""
     base = base_dir or (Path.home() / ".codex")
+    is_default_base = base_dir is None
+    effective_hermes_dir = hermes_dir if hermes_dir is not None else (codex_scanner.default_hermes_dir() if is_default_base else None)
     sessions_root = base / "sessions"
     history_file = base / "history.jsonl"
     f_cache = file_cache if file_cache is not None else {}
@@ -657,7 +660,150 @@ def scan_codex_monthly(
             }
             dirty[0] = True
 
+    # 3. Include Hermes Agent OpenAI Codex / ChatGPT subscription usage from state.db files
+    if effective_hermes_dir is not None and effective_hermes_dir.exists():
+        _merge_hermes_codex_monthly(results, date_set, effective_hermes_dir)
+
     return results
+
+
+def _merge_hermes_codex_monthly(
+    results: dict[str, dict[str, Any]],
+    date_set: set[str],
+    hermes_dir: Path,
+) -> None:
+    """Merge Hermes Agent openai-codex SQLite usage into monthly Codex daily buckets."""
+    import sqlite3
+    from collections import Counter
+
+    for _profile, db_path in codex_scanner.iter_hermes_state_dbs(hermes_dir):
+        con = codex_scanner._open_sqlite_ro(db_path)
+        if con is None:
+            continue
+        try:
+            tables = codex_scanner._table_set(con)
+            if "sessions" not in tables:
+                continue
+
+            usage_by_session: dict[str, list[dict[str, Any]]] = {}
+            if "session_model_usage" in tables:
+                try:
+                    for row in con.execute(
+                        "SELECT session_id, model, billing_provider, billing_base_url, "
+                        "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
+                        "first_seen, last_seen FROM session_model_usage"
+                    ):
+                        if not codex_scanner._is_hermes_codex_billing(row["billing_provider"], row["billing_base_url"]):
+                            continue
+                        sid = str(row["session_id"] or "").strip()
+                        if sid:
+                            usage_by_session.setdefault(sid, []).append(dict(row))
+                except sqlite3.Error:
+                    pass
+
+            try:
+                sess_rows = list(con.execute(
+                    "SELECT id, model, billing_provider, billing_base_url, started_at, last_activity_at, "
+                    "api_call_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens "
+                    "FROM sessions"
+                ))
+            except sqlite3.Error:
+                continue
+
+            for srow in sess_rows:
+                sid = str(srow["id"] or "").strip()
+                if not sid:
+                    continue
+                is_codex_sess = codex_scanner._is_hermes_codex_billing(srow["billing_provider"], srow["billing_base_url"])
+                u_rows = usage_by_session.get(sid) or []
+                if not is_codex_sess and not u_rows:
+                    continue
+
+                last_ts = max(
+                    [
+                        codex_scanner.normalize_timestamp_seconds(srow["started_at"]),
+                        codex_scanner.normalize_timestamp_seconds(srow["last_activity_at"]),
+                    ]
+                    + [codex_scanner.normalize_timestamp_seconds(u.get("last_seen")) for u in u_rows]
+                )
+                fallback_date = scanner_common.local_date_from_timestamp(last_ts)
+
+                prompts_by_day: Counter[str] = Counter()
+                steps_by_day: Counter[str] = Counter()
+                if "messages" in tables:
+                    try:
+                        for mrow in con.execute(
+                            "SELECT role, timestamp FROM messages WHERE session_id = ?",
+                            (sid,),
+                        ):
+                            role = str(mrow["role"] or "").strip().lower()
+                            ev_date = scanner_common.local_date_from_timestamp(mrow["timestamp"]) or fallback_date
+                            if not ev_date:
+                                continue
+                            if role == "user":
+                                prompts_by_day[ev_date] += 1
+                            elif role == "assistant":
+                                steps_by_day[ev_date] += 1
+                    except sqlite3.Error:
+                        pass
+
+                if not steps_by_day:
+                    api_calls = scanner_common.safe_int(srow["api_call_count"], 0)
+                    if api_calls > 0 and fallback_date:
+                        steps_by_day[fallback_date] += api_calls
+
+                for d, cnt in prompts_by_day.items():
+                    if d in date_set:
+                        results[d]["prompts"] += cnt
+                for d, cnt in steps_by_day.items():
+                    if d in date_set:
+                        results[d]["steps"] += cnt
+
+                day_weights = dict(steps_by_day) if steps_by_day else dict(prompts_by_day)
+                usage_entries: list[tuple[str, int, int, int, int, str]] = []
+                if u_rows:
+                    for u in u_rows:
+                        m_name = codex_scanner.clean_model_display_name(str(u.get("model") or srow["model"] or "GPT-6 Luna"))
+                        inp = max(0, scanner_common.safe_int(u.get("input_tokens"), 0))
+                        out = max(0, scanner_common.safe_int(u.get("output_tokens"), 0))
+                        cread = max(0, scanner_common.safe_int(u.get("cache_read_tokens"), 0))
+                        cwrite = max(0, scanner_common.safe_int(u.get("cache_write_tokens"), 0))
+                        u_date = scanner_common.local_date_from_timestamp(u.get("last_seen") or u.get("first_seen") or last_ts) or fallback_date
+                        usage_entries.append((m_name, inp, out, cread, cwrite, u_date))
+                else:
+                    m_name = codex_scanner.clean_model_display_name(str(srow["model"] or "GPT-6 Luna"))
+                    inp = max(0, scanner_common.safe_int(srow["input_tokens"], 0))
+                    out = max(0, scanner_common.safe_int(srow["output_tokens"], 0))
+                    cread = max(0, scanner_common.safe_int(srow["cache_read_tokens"], 0))
+                    cwrite = max(0, scanner_common.safe_int(srow["cache_write_tokens"], 0))
+                    usage_entries.append((m_name, inp, out, cread, cwrite, fallback_date))
+
+                for m_name, inp, out, cread, cwrite, u_date in usage_entries:
+                    if inp + out + cread + cwrite <= 0:
+                        continue
+                    inp_d = codex_scanner._distribute_by_day_weights(inp, day_weights, u_date)
+                    out_d = codex_scanner._distribute_by_day_weights(out, day_weights, u_date)
+                    cr_d = codex_scanner._distribute_by_day_weights(cread, day_weights, u_date)
+                    cw_d = codex_scanner._distribute_by_day_weights(cwrite, day_weights, u_date)
+                    for day in (set(inp_d) | set(out_d) | set(cr_d) | set(cw_d)):
+                        if day not in date_set:
+                            continue
+                        di, do, dcr, dcw = inp_d.get(day, 0), out_d.get(day, 0), cr_d.get(day, 0), cw_d.get(day, 0)
+                        tot = di + do + dcr + dcw
+                        if tot <= 0:
+                            continue
+                        d_stat = results[day]
+                        d_stat["inputTokens"] += di
+                        d_stat["outputTokens"] += do
+                        d_stat["cacheReadTokens"] += dcr
+                        d_stat["cacheCreationTokens"] += dcw
+                        d_stat["tokens"] += tot
+                        d_stat["models"][m_name] += tot
+                        c = codex_scanner.estimate_codex_token_cost(m_name, di, do, dcr, dcw)
+                        d_stat["cost"] += c
+                        d_stat["modelCosts"][m_name] += c
+        finally:
+            con.close()
 
 
 def aggregate_monthly(
